@@ -159,6 +159,9 @@ func (q *Quota) evaluateProviderUsageWithPolicy(usage *types.Usage, policy *quot
 		decision.Components = append(decision.Components, PriceComponentDecision{Name: componentName, Status: PriceComponentPriceable, Charge: int64(charge), ProviderUnits: true})
 	}
 
+	if status := q.reconcileResponsesSearch(usage, policy.modelName); status != "" {
+		decision.Components = append(decision.Components, PriceComponentDecision{Name: "unit:" + types.APIToolTypeWebSearch, Status: status})
+	}
 	q.extraBillingData = nil
 	keys := make([]string, 0, len(usage.ExtraBilling))
 	for key := range usage.ExtraBilling {
@@ -217,6 +220,59 @@ func (q *Quota) evaluateProviderUsageWithPolicy(usage *types.Usage, policy *quot
 		}
 	}
 	return decision
+}
+
+// 所有流增量、终态和后台快照合并后，才用绝对次数替换两类搜索推断。
+func (q *Quota) reconcileResponsesSearch(usage *types.Usage, modelName string) PriceComponentStatus {
+	search := usage.ResponsesSearch
+	if search == (types.ResponsesSearchEvidence{}) {
+		return ""
+	}
+	service, other := types.APIToolTypeWebSearchPreview, types.APIToolTypeWebSearch
+	if search.GA && !search.Preview {
+		service, other = other, service
+	}
+	conflict := search.Conflict || usage.HasExtraBillingConflict(service) || usage.HasExtraBillingConflict(other)
+	var billing types.ExtraBilling
+	hasCurrent := usage.HasProviderExtraBilling(service)
+	if hasCurrent {
+		billing = usage.ExtraBilling[service]
+	}
+	if search.NumRequests != nil {
+		billing.CallCount = *search.NumRequests
+	} else if !conflict {
+		// 同一流的完成项已按身份累计。独立快照可能使用另一计数键，
+		// 两个累计视图取较大值，无汇总的混合声明沿用 preview 费率。
+		if !usage.HasProviderExtraBilling(other) {
+			return ""
+		}
+		inferred := usage.ExtraBilling[other]
+		if hasCurrent {
+			billing.CallCount = max(inferred.CallCount, billing.CallCount)
+		} else {
+			billing = inferred
+		}
+	}
+	for _, key := range []string{service, other} {
+		delete(usage.ExtraBilling, key)
+		delete(usage.ProviderExtraBilling, key)
+	}
+	if conflict {
+		q.addBillingDiagnostic("responses_web_search_conflict")
+		return PriceComponentConflictingEvidence
+	}
+	if billing.CallCount == 0 {
+		return PriceComponentNotApplicable
+	}
+	if search.NumRequests != nil && search.GA == search.Preview { // 无声明或混合声明
+		ga := getDefaultExtraServicePrice(types.APIToolTypeWebSearch, modelName, "")
+		if ga != getDefaultExtraServicePrice(types.APIToolTypeWebSearchPreview, modelName, "") {
+			q.addBillingDiagnostic("responses_web_search_price_ambiguous")
+			return PriceComponentMissingEvidence
+		}
+	}
+	usage.SetProviderExtraBilling(service, billing.Type, billing.CallCount)
+	return ""
 }
 
 func saturatingMultiplyInt(value, count int) int {

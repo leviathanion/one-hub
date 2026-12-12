@@ -1560,6 +1560,7 @@ func ApplyResponsesExtraBillingWithImagePartialCounts(response *OpenAIResponsesR
 	if response == nil || usage == nil {
 		return
 	}
+	usage.ResponsesSearch.Observe(response, true)
 	imageGenerationType := ResponsesImageGenerationBillingType(response)
 	searchServiceType, searchType := ResponsesWebSearchBilling(response)
 	if searchServiceType == "" {

@@ -19,6 +19,7 @@ type Usage struct {
 	ExtraTokens            map[string]int          `json:"-"`
 	ExtraUsageUnits        map[string]float64      `json:"-"`
 	ExtraBilling           map[string]ExtraBilling `json:"-"`
+	ResponsesSearch        ResponsesSearchEvidence `json:"-"`
 	BillingDiagnostics     map[string]bool         `json:"-"`
 	ResponseModel          string                  `json:"-"`
 	ServiceTier            string                  `json:"-"`

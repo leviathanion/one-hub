@@ -127,6 +127,7 @@ type UsageEvent struct {
 	ExtraTokens                   map[string]int          `json:"-"`
 	ExtraUsageUnits               map[string]float64      `json:"-"`
 	ExtraBilling                  map[string]ExtraBilling `json:"-"`
+	ResponsesSearch               ResponsesSearchEvidence `json:"-"`
 	BillingDiagnostics            map[string]bool         `json:"-"`
 	ProviderExtraBilling          map[string]bool         `json:"-"`
 	ProviderIndependentUsageUnits map[string]bool         `json:"-"`
@@ -257,6 +258,7 @@ func (u *UsageEvent) ToChatUsage() *Usage {
 		ExtraTokens:                   cloneExtraTokensMap(u.ExtraTokens),
 		ExtraUsageUnits:               cloneExtraUsageUnitsMap(u.ExtraUsageUnits),
 		ExtraBilling:                  cloneExtraBillingMap(u.ExtraBilling),
+		ResponsesSearch:               u.ResponsesSearch,
 		BillingDiagnostics:            cloneBillingDiagnostics(u.BillingDiagnostics),
 		ResponseModel:                 u.ResponseModel,
 		ServiceTier:                   u.ServiceTier,
@@ -388,6 +390,7 @@ func (u *UsageEvent) Merge(other *UsageEvent) {
 	u.ExtraTokens = mergeExtraTokensMap(u.ExtraTokens, other.ExtraTokens)
 	u.ExtraUsageUnits = mergeExtraUsageUnitsMap(u.ExtraUsageUnits, other.ExtraUsageUnits)
 	u.MergeExtraBilling(other.ExtraBilling)
+	u.ResponsesSearch.Merge(other.ResponsesSearch)
 	u.BillingDiagnostics = mergeBillingDiagnostics(u.BillingDiagnostics, other.BillingDiagnostics)
 	u.ProviderExtraBilling = mergeBillingDiagnostics(u.ProviderExtraBilling, other.ProviderExtraBilling)
 	u.ProviderIndependentUsageUnits = mergeBillingDiagnostics(u.ProviderIndependentUsageUnits, other.ProviderIndependentUsageUnits)
