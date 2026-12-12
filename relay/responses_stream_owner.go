@@ -29,15 +29,19 @@ func newResponsesSSEEventFramer(maxBytes int) *commonresponses.SSEChunkFramer {
 }
 
 func responseNativeResponsesStreamClient(c *gin.Context, stream commonresponses.EventStream, observer *commonresponses.StreamObserver) (time.Time, *types.OpenAIErrorWithStatusCode) {
-	return responseResponsesStreamClient(c, stream, observer, 0, false)
+	return responseResponsesStreamClient(c, stream, observer, nil, nil)
 }
 
 func responseStoredResponsesStreamClient(c *gin.Context, stream commonresponses.EventStream, observer *commonresponses.StreamObserver, channelID int) (time.Time, *types.OpenAIErrorWithStatusCode) {
-	return responseResponsesStreamClient(c, stream, observer, channelID, true)
+	return responseResponsesStreamClient(c, stream, observer, func(id string) *types.OpenAIErrorWithStatusCode {
+		return persistStoredResponseOwner(c, id, channelID)
+	}, nil)
 }
 
 // 同一个读取循环分别拥有证据观察和交付许可；业务 terminal 不结束传输。
-func responseResponsesStreamClient(c *gin.Context, stream commonresponses.EventStream, observer *commonresponses.StreamObserver, channelID int, durable bool) (time.Time, *types.OpenAIErrorWithStatusCode) {
+func responseResponsesStreamClient(c *gin.Context, stream commonresponses.EventStream, observer *commonresponses.StreamObserver,
+	persistOwner func(string) *types.OpenAIErrorWithStatusCode, onTerminal func(),
+) (time.Time, *types.OpenAIErrorWithStatusCode) {
 	defer func() {
 		ctx, cancel := boundedResponsesLifecycleContext(context.WithoutCancel(c.Request.Context()))
 		defer cancel()
@@ -60,7 +64,6 @@ func responseResponsesStreamClient(c *gin.Context, stream commonresponses.EventS
 	var failure *types.OpenAIErrorWithStatusCode
 	var cleanupDeadline time.Time
 	var buffered strings.Builder
-	ownerPersisted := !durable
 	headersReady := false
 
 	prepareHeaders := func() {
@@ -103,54 +106,57 @@ func responseResponsesStreamClient(c *gin.Context, stream commonresponses.EventS
 			fail(common.ErrorWrapperLocal(err, "write_response_body_failed", http.StatusInternalServerError))
 		}
 	}
-	deliver := func(raw string) {
+	firstEvent := true
+	deliver := func(bom, event string) {
 		if failure != nil {
 			return
 		}
-		raw = redactProviderSSEEvent(raw, credentials...)
-		if ownerPersisted {
+		raw := bom + redactProviderSSEEvent(event, credentials...)
+		// 纯注释不携带资源身份，但不能越过已经暂存的业务帧。
+		if persistOwner == nil || buffered.Len() == 0 && requester.SSECommentsOnly(event) {
 			write(raw)
 			return
 		}
-		if len(raw) > storedResponsesStreamBarrierMaxBytes-buffered.Len() {
-			fail(common.StringErrorWrapperLocal("provider stream did not establish a stored response id within the buffering limit", "invalid_provider_response", http.StatusBadGateway))
-			return
-		}
-		buffered.WriteString(raw)
 		if id := observer.ObservedResponseID(); id != "" {
-			if err := persistStoredResponseOwner(c, id, channelID); err != nil {
+			if err := persistOwner(id); err != nil {
 				fail(err)
 				return
 			}
-			ownerPersisted = true
+			persistOwner = nil
 		} else if observer.TerminalKind() != commonresponses.StreamTerminalError {
+			// 只缓冲等待归属的前缀。携带 ID 的帧已受单事件上限约束。
+			if len(raw) > storedResponsesStreamBarrierMaxBytes-buffered.Len() {
+				fail(common.StringErrorWrapperLocal("provider stream did not establish a stored response id within the buffering limit", "invalid_provider_response", http.StatusBadGateway))
+				return
+			}
+			buffered.WriteString(raw)
 			return
 		}
 		write(buffered.String())
 		buffered.Reset()
+		write(raw)
 	}
 	observe := func(event string) (bool, error) {
 		if !cleanupDeadline.IsZero() && time.Now().After(cleanupDeadline) {
 			return true, context.DeadlineExceeded
 		}
-		if _, hasData := commonresponses.SSEDataPayload(event); !hasData {
-			deliver(event)
-			return false, nil
-		}
-		if err := observer.ObserveEvent(event); err != nil {
+		bom, event := splitSSEStart(c, event, firstEvent)
+		firstEvent = false
+		if err := observer.ObserveEventWithUsage(event, stream.ObserveResponsesEvent); err != nil {
 			return true, err
 		}
-		if err := stream.ObserveResponsesEvent(event); err != nil {
-			return true, err
+		deliver(bom, event)
+		if onTerminal != nil && observer.TerminalKind() == commonresponses.StreamTerminalResponse {
+			onTerminal()
+			onTerminal = nil
 		}
-		deliver(event)
 		// owner/write 失败后继续观察已取得 chunk；不再接收下一 chunk。
 		return false, nil
 	}
 	finish := func(streamErr error) (time.Time, *types.OpenAIErrorWithStatusCode) {
 		if failure == nil && ctx.Err() == nil {
 			// EOF 不补事件；原始尾部仍经过同一个安全和 owner 屏障。
-			deliver(framer.TakePending())
+			deliver(splitSSEStart(c, framer.TakePending(), firstEvent))
 		}
 		if failure == nil {
 			// 下游停止会取消 I/O context；真实读取原因仍由 reader 持有。
@@ -168,7 +174,7 @@ func responseResponsesStreamClient(c *gin.Context, stream commonresponses.EventS
 				fail(common.ErrorWrapperLocal(streamErr, relay_util.ResponsesStreamFailureCode(streamErr), http.StatusBadGateway))
 			case ctx.Err() != nil:
 				fail(common.ErrorWrapperLocal(ctx.Err(), "stream_interrupted", http.StatusBadGateway))
-			case !ownerPersisted && observer.TerminalKind() != commonresponses.StreamTerminalError:
+			case persistOwner != nil && observer.TerminalKind() != commonresponses.StreamTerminalError:
 				fail(common.StringErrorWrapperLocal("provider stream ended before establishing a stored response id", "invalid_provider_response", http.StatusBadGateway))
 			}
 		}

@@ -1,8 +1,10 @@
 package responses
 
 import (
-	"one-api/types"
+	"strings"
 	"testing"
+
+	"one-api/types"
 )
 
 func TestStreamObserverPreservesOpaqueResponseIdentity(t *testing.T) {
@@ -33,5 +35,18 @@ func TestToolBillingOpaqueIDsDoNotAlias(t *testing.T) {
 	}
 	if _, _, err := responsesToolBillingIdentity("Item", &types.ResponsesOutput{ID: " Item "}, nil); err == nil {
 		t.Fatal("conflicting raw item IDs were merged")
+	}
+}
+
+func TestStreamUsageIndependentOfLifecycleProjection(t *testing.T) {
+	observer := NewStreamObserver()
+	raw := `data: {"type":"response.output_item.done","item":{"type":"web_search_call","status":"completed"},"future":` + strings.Repeat("[", 70) + "1" + strings.Repeat("]", 70) + "}"
+	var observed bool
+	err := observer.ObserveEventWithUsage(raw, func(event string) error {
+		observed = event == raw
+		return nil
+	})
+	if err != nil || !observed || observer.ObservedResponseID() != "" {
+		t.Fatalf("独立的用量观察失败，observed=%t err=%v", observed, err)
 	}
 }

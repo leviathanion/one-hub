@@ -165,12 +165,6 @@ func closeBackgroundWithoutHandle(parent context.Context, task *model.Task, reas
 	}
 }
 func acceptBackgroundResponse(parent context.Context, task *model.Task, id string) error {
-	if task.ProviderState == model.TaskProviderStateAccepted || task.ProviderState == model.TaskProviderStateClosed {
-		if model.TaskProviderID(task) != id {
-			return model.ErrResponseOwnerConflict
-		}
-		return nil
-	}
 	data := backgroundTaskData(task)
 	owner, err := model.NewBackgroundResponseOwner(id, task.UserId, task.TokenID, task.ChannelId, time.Now(), data.Store, task.ProviderNamespace, task.ProviderTaskScopeIncarnation)
 	if err != nil {
@@ -206,17 +200,14 @@ func (r *relayResponses) sendBackgroundResponse() (*types.OpenAIErrorWithStatusC
 			closeBackgroundWithoutHandle(r.c.Request.Context(), task, "submission outcome has no recoverable response id")
 		}
 	}()
-	var sink *backgroundObservationSink
-	defer func() { sink.Close() }()
-	observe := func(response *types.OpenAIResponsesResponses, usage *types.Usage) {
-		if sink == nil {
-			// 接受幂等重放后，Task 可能已替换为先前请求的持久 owner。
-			sink = newBackgroundObservationSink(r.c.Request.Context(), task.OwnerID)
-			r.c.Set(responsesBackgroundObserverDoneContextKey, sink.done)
-		}
-		sink.Submit(response, usage)
-	}
 	usage := &types.Usage{}
+	observe := func(response *types.OpenAIResponsesResponses) {
+		// 接受幂等重放后，Task 可能已替换为先前请求的持久 owner。
+		sink := newBackgroundObservationSink(r.c.Request.Context(), task.OwnerID)
+		r.c.Set(responsesBackgroundObserverDoneContextKey, sink.done)
+		sink.Submit(response, usage)
+		sink.Close()
+	}
 	r.provider.SetUsage(usage)
 	r.responsesRequest.Model = r.modelName
 	if r.responsesRequest.Stream {
@@ -230,28 +221,30 @@ func (r *relayResponses) sendBackgroundResponse() (*types.OpenAIErrorWithStatusC
 		if apiErr != nil {
 			return apiErr, true
 		}
+		observer := commonresponses.NewStreamObserver()
+		tracking := true
 		wrapped := commonresponses.NewEventStream(stream, func(event string) error {
-			payload, ok := commonresponses.SSEDataPayload(event)
-			if !ok {
-				return nil
-			}
-			observed, err := commonresponses.ObserveEventLifecycle([]byte(payload))
-			if err != nil || !commonresponses.IsResponseLifecycleEvent(observed.Type) || observed.Response == nil {
-				_ = stream.ObserveResponsesEvent(event)
-				return nil
-			}
-			if observed.Response.ID != "" {
-				if err := acceptBackgroundResponse(r.c.Request.Context(), task, observed.Response.ID); err != nil {
-					return err
-				}
-			}
-			_ = stream.ObserveResponsesEvent(event)
-			if task.ProviderState == model.TaskProviderStateAccepted {
-				observe(observed.Response, usage)
+			// 超限后仍交付原帧，由同一任务轮询结算。
+			if tracking && stream.ObserveResponsesEvent(event) != nil {
+				tracking = false
 			}
 			return nil
 		})
-		first, apiErr := responseNativeResponsesStreamClient(r.c, wrapped, commonresponses.NewStreamObserver())
+		accept := func(id string) *types.OpenAIErrorWithStatusCode {
+			if err := acceptBackgroundResponse(r.c.Request.Context(), task, id); err != nil {
+				return storedResponsesUnavailableError()
+			}
+			return nil
+		}
+		// 完整终态立即交给 Task。提前断流时保留已观察的快照，供轮询继续。
+		submit := func() {
+			if tracking && task.ProviderState == model.TaskProviderStateAccepted {
+				observe(observer.FinalResponse())
+				tracking = false
+			}
+		}
+		first, apiErr := responseResponsesStreamClient(r.c, wrapped, observer, accept, submit)
+		submit()
 		r.SetFirstResponseTime(first)
 		return apiErr, true
 	}
@@ -269,7 +262,7 @@ func (r *relayResponses) sendBackgroundResponse() (*types.OpenAIErrorWithStatusC
 		apiErr.UpstreamAccepted = true
 		return apiErr, true
 	}
-	observe(response, usage)
+	observe(response)
 	return responseJsonClient(r.c, response), true
 }
 

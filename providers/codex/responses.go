@@ -561,11 +561,7 @@ func (p *CodexProvider) collectResponsesStreamResponse(stream commonresponses.Ev
 			eventError = codexAcceptedStreamError(err, "stream_decode_failed")
 			return true, nil
 		}
-		if err := observer.ObserveEvent(event); err != nil {
-			eventError = codexAcceptedStreamError(err, "provider_protocol_error")
-			return true, nil
-		}
-		if err := stream.ObserveResponsesEvent(event); err != nil {
+		if err := observer.ObserveEventWithUsage(event, stream.ObserveResponsesEvent); err != nil {
 			eventError = codexAcceptedStreamError(err, "provider_protocol_error")
 			return true, nil
 		}

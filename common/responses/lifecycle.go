@@ -23,6 +23,7 @@ type ObservedEvent struct {
 
 	ResponseObject       bool
 	Response             *types.OpenAIResponsesResponses
+	topResponseID        json.RawMessage
 	ResponseErrorPresent bool
 	TopLevelError        json.RawMessage
 	TopLevelCode         json.RawMessage
@@ -40,6 +41,7 @@ func ObserveEventLifecycle(payload []byte) (ObservedEvent, error) {
 	}
 	observed := ObservedEvent{
 		Type:            eventType,
+		topResponseID:   object.Fields["response_id"],
 		TopLevelError:   cloneRaw(object.Fields["error"]),
 		TopLevelCode:    cloneRaw(object.Fields["code"]),
 		TopLevelMessage: cloneRaw(object.Fields["message"]),

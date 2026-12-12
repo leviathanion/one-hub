@@ -621,10 +621,7 @@ func (h *OpenAIResponsesStreamHandler) ChatSSEHandler(observe func(string) error
 			}
 			line := []byte("data: " + payload)
 			h.handleChatStream(&line, dataChan, errChan, func() (bool, error) {
-				err := observer.ObserveEvent(event)
-				if err == nil {
-					err = observe(event)
-				}
+				err := observer.ObserveEventWithUsage(event, observe)
 				return !observer.ProviderRejected(), err
 			})
 			return bytes.Equal(line, requester.StreamClosed), nil
