@@ -1,31 +1,30 @@
 package gemini
 
 import (
-	"bytes"
 	"encoding/json"
+	"math"
 	"net/http"
 	"one-api/common"
 	"one-api/common/providerresponse"
 	"one-api/common/requestctx"
 	"one-api/common/requester"
+	"one-api/common/responses"
 	"one-api/types"
 	"strings"
 )
 
-type GeminiRelayStreamHandler struct {
-	Usage                *types.Usage
-	Prefix               string
-	ModelName            string
-	RequireCachedContent bool
-	RequireInputImage    bool
+type nativeStreamHandler struct {
+	usage                *types.Usage
+	requireCachedContent bool
+	requireInputImage    bool
 	expectedCandidates   int
 	observedCandidates   map[int64]struct{}
 	finishedCandidates   map[int64]struct{}
 	terminalObserved     bool
 
-	key       string
-	framer    *requester.SSEEventFramer
-	ErrorSeen bool
+	credentials []string
+	framer      *requester.SSEEventFramer
+	started     bool
 }
 
 func (p *GeminiProvider) CreateGeminiChat(request *NativeRequest) (*GeminiChatResponse, *types.OpenAIErrorWithStatusCode) {
@@ -70,20 +69,6 @@ func (p *GeminiProvider) CreateGeminiChatStream(request *NativeRequest) (request
 	}
 	defer req.Body.Close()
 
-	channel := p.GetChannel()
-
-	chatHandler := &GeminiRelayStreamHandler{
-		Usage:                p.Usage,
-		ModelName:            request.Model,
-		Prefix:               `data: `,
-		RequireCachedContent: request.UsesCachedContent(),
-		RequireInputImage:    request.UsesInputImages(),
-		expectedCandidates:   geminiExpectedCandidateCount(nil, request.Raw),
-
-		key:    channel.Key,
-		framer: requester.NewSSEEventFramer(16 << 20),
-	}
-
 	// 发送请求
 	streamRequester := p.Requester.ForHTTPProfile(requester.HTTPProfileLongStream)
 	resp, errWithCode := streamRequester.SendRequestRawCheckedNativeDialect(req, providerresponse.OperationUnknown)
@@ -95,25 +80,29 @@ func (p *GeminiProvider) CreateGeminiChatStream(request *NativeRequest) (request
 		p.Context.Set(requestctx.ProviderResponseHeadersContextKey, requestctx.SafeProviderResponseHeaders(resp.Header))
 		p.Context.Set(requestctx.ProviderResponseStatusContextKey, resp.StatusCode)
 	}
-	stream, errWithCode := requester.RequestNoTrimStreamWithEmitterOptions(streamRequester, resp, chatHandler.HandlerStreamWithEmitter, requester.StreamReadOptions{
-		RequireProtocolTerminal:   true,
-		ProtocolTerminalPredicate: chatHandler.protocolTerminalObserved,
-	})
-	if errWithCode != nil {
-		return nil, errWithCode
-	}
-
-	return stream, nil
+	return NewNativeStream(streamRequester, resp, request, p.Usage, p.GetChannel().Key)
 }
 
-func (h *GeminiRelayStreamHandler) HandlerStreamWithEmitter(rawLine *[]byte, emitter requester.StreamEmitter[string]) {
-	if h == nil || rawLine == nil {
-		return
+// NewNativeStream 让 Gemini 和 Vertex AI 共用原生 SSE 的分帧、用量和终态观察。
+func NewNativeStream(streamRequester *requester.HTTPRequester, resp *http.Response, request *NativeRequest, usage *types.Usage, credentials ...string) (requester.StreamReaderInterface[string], *types.OpenAIErrorWithStatusCode) {
+	h := &nativeStreamHandler{
+		usage:                usage,
+		requireCachedContent: request.UsesCachedContent(),
+		requireInputImage:    request.UsesInputImages(),
+		expectedCandidates:   request.expectedCandidateCount(),
+		credentials:          credentials,
+		framer:               requester.NewSSEEventFramer(16 << 20),
 	}
-	if h.framer == nil {
-		h.framer = requester.NewSSEEventFramer(16 << 20)
-	}
-	event, complete, err := h.framer.PushLine(*rawLine)
+	return requester.RequestNoTrimStreamWithEmitterOptions(streamRequester, resp, h.handleLine, requester.StreamReadOptions{
+		SSELines:                  true,
+		RequireProtocolTerminal:   true,
+		ProtocolTerminalPredicate: h.protocolTerminalObserved,
+	})
+}
+
+func (h *nativeStreamHandler) handleLine(rawLine *[]byte, emitter requester.StreamEmitter[string]) {
+	line := *rawLine
+	event, complete, err := h.framer.PushLine(line)
 	*rawLine = nil
 	if err != nil {
 		*rawLine = requester.StreamClosed
@@ -121,30 +110,37 @@ func (h *GeminiRelayStreamHandler) HandlerStreamWithEmitter(rawLine *[]byte, emi
 		return
 	}
 	if !complete {
+		// 末尾心跳可以没有空行。仅单独交付注释，避免拆散已有字段的事件。
+		if h.terminalObserved && h.framer.BufferedLen() == len(line) && requester.SSECommentsOnly(string(line)) {
+			emitter.SendData(h.framer.TakePending())
+		}
 		return
 	}
-	payload := geminiSSEPayload(event)
+	wire := string(event)
+	logical := wire
+	if !h.started {
+		h.started = true
+		logical = strings.TrimPrefix(logical, requester.SSEUTF8BOM)
+	}
+	payload, hasData := responses.SSEDataPayload(logical)
 	var geminiResponse GeminiChatResponse
-	if json.Unmarshal(payload, &geminiResponse) != nil {
-		safe := string(event)
-		emitter.SendData(safe)
+	if !hasData || json.Unmarshal([]byte(payload), &geminiResponse) != nil {
+		emitter.SendData(wire)
 		return
-	}
-	if geminiResponse.ErrorInfo != nil {
-		cleaningError(geminiResponse.ErrorInfo, h.key)
 	}
 	if geminiResponse.UsageMetadata != nil {
 		usage := ConvertOpenAIUsage(geminiResponse.UsageMetadata, firstNonEmpty(geminiResponse.ModelVersion, geminiResponse.Model))
-		usage.MergeProviderAttribution(h.Usage.ResponseModel, h.Usage.ServiceTier)
-		applyGeminiUsageRequirements(&usage, h.RequireCachedContent, h.RequireInputImage)
-		*h.Usage = usage
+		usage.MergeProviderAttribution(h.usage.ResponseModel, h.usage.ServiceTier)
+		applyGeminiUsageRequirements(&usage, h.requireCachedContent, h.requireInputImage)
+		*h.usage = usage
 	}
-	safeEvent := string(event)
-	if !emitter.SendData(safeEvent) {
+	if !emitter.SendData(wire) {
 		return
 	}
 	if geminiResponse.ErrorInfo != nil {
-		h.ErrorSeen = true
+		for _, credential := range h.credentials {
+			cleaningError(geminiResponse.ErrorInfo, credential)
+		}
 		*rawLine = requester.StreamClosed
 		emitter.SendError(geminiResponse.ErrorInfo)
 		return
@@ -155,30 +151,24 @@ func (h *GeminiRelayStreamHandler) HandlerStreamWithEmitter(rawLine *[]byte, emi
 	h.geminiResponseIsTerminal(&geminiResponse)
 }
 
-// geminiExpectedCandidateCount is the request-side completion contract. The
-// provider may send one response event per candidate, so a candidate's
-// finishReason cannot establish a whole-response terminal fact for a request
-// that asked for more candidates.
-func geminiExpectedCandidateCount(request *GeminiChatRequest, rawRequest []byte) int {
-	if request != nil && request.GenerationConfig.CandidateCount > 0 {
-		return request.GenerationConfig.CandidateCount
+// 仅在观察流终态时读取候选数。ProtoJSON 的 int32 可带引号、小数点或指数。
+func (r *NativeRequest) expectedCandidateCount() int {
+	var raw map[string]json.RawMessage
+	if json.Unmarshal(r.Raw, &raw) != nil {
+		return 1
 	}
-	if len(rawRequest) > 0 {
-		// 原生请求保持 raw wire；终态观察也须识别 ProtoJSON 的两种字段名。
-		// 这里只提取候选数，不改写请求或替上游校验其他参数。
-		var raw map[string]json.RawMessage
-		if json.Unmarshal(rawRequest, &raw) == nil {
-			for _, configField := range []string{"generationConfig", "generation_config"} {
-				var generationConfig map[string]json.RawMessage
-				if json.Unmarshal(raw[configField], &generationConfig) != nil {
-					continue
-				}
-				for _, countField := range []string{"candidateCount", "candidate_count"} {
-					var count int
-					if json.Unmarshal(generationConfig[countField], &count) == nil && count > 0 {
-						return count
-					}
-				}
+	for _, configField := range []string{"generationConfig", "generation_config"} {
+		var config map[string]json.RawMessage
+		if json.Unmarshal(raw[configField], &config) != nil {
+			continue
+		}
+		for _, countField := range []string{"candidateCount", "candidate_count"} {
+			var number json.Number
+			if json.Unmarshal(config[countField], &number) != nil {
+				continue
+			}
+			if n, err := number.Float64(); err == nil && n > 0 && n <= math.MaxInt32 && n == math.Trunc(n) {
+				return int(n)
 			}
 		}
 	}
@@ -189,11 +179,11 @@ func geminiExpectedCandidateCount(request *GeminiChatRequest, rawRequest []byte)
 // from a candidate's finishReason. A prompt block is an explicit whole
 // response outcome; otherwise every observed/requested candidate must finish
 // before physical EOF is accepted.
-func (h *GeminiRelayStreamHandler) geminiResponseIsTerminal(response *GeminiChatResponse) bool {
+func (h *nativeStreamHandler) geminiResponseIsTerminal(response *GeminiChatResponse) bool {
 	if h == nil || response == nil {
 		return false
 	}
-	if response.PromptFeedback != nil && strings.TrimSpace(response.PromptFeedback.BlockReason) != "" {
+	if response.PromptFeedback.blocked() {
 		h.terminalObserved = true
 		return true
 	}
@@ -206,17 +196,13 @@ func (h *GeminiRelayStreamHandler) geminiResponseIsTerminal(response *GeminiChat
 	}
 	for _, candidate := range response.Candidates {
 		h.observedCandidates[candidate.Index] = struct{}{}
-		if candidate.FinishReason != nil && strings.TrimSpace(*candidate.FinishReason) != "" {
+		if candidate.FinishReason != nil && ConvertFinishReason(strings.TrimSpace(*candidate.FinishReason)) != "" {
 			h.finishedCandidates[candidate.Index] = struct{}{}
 		} else {
 			delete(h.finishedCandidates, candidate.Index)
 		}
 	}
-	expected := h.expectedCandidates
-	if expected <= 0 {
-		expected = 1
-	}
-	if len(h.observedCandidates) == expected && len(h.finishedCandidates) == expected {
+	if len(h.observedCandidates) == h.expectedCandidates && len(h.finishedCandidates) == h.expectedCandidates {
 		h.terminalObserved = true
 	} else if len(response.Candidates) > 0 {
 		h.terminalObserved = false
@@ -224,57 +210,9 @@ func (h *GeminiRelayStreamHandler) geminiResponseIsTerminal(response *GeminiChat
 	return h.terminalObserved
 }
 
-func (h *GeminiRelayStreamHandler) protocolTerminalObserved() bool {
+func (h *nativeStreamHandler) protocolTerminalObserved() bool {
 	if h == nil || !h.terminalObserved {
 		return false
 	}
 	return h.framer == nil || h.framer.BufferedLen() == 0
-}
-
-func geminiSSEPayload(event []byte) []byte {
-	data := make([]string, 0, 1)
-	for _, line := range strings.Split(string(event), "\n") {
-		line = strings.TrimSuffix(line, "\r")
-		if strings.HasPrefix(line, "data:") {
-			data = append(data, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
-		}
-	}
-	return []byte(strings.Join(data, "\n"))
-}
-
-func (h *GeminiRelayStreamHandler) HandlerStream(rawLine *[]byte, dataChan chan string, errChan chan error) {
-	rawStr := string(*rawLine)
-	// 如果rawLine 前缀不为data:，则直接返回
-	if !strings.HasPrefix(rawStr, h.Prefix) {
-		dataChan <- rawStr
-		return
-	}
-
-	noSpaceLine := bytes.TrimSpace(*rawLine)
-	noSpaceLine = noSpaceLine[6:]
-
-	var geminiResponse GeminiChatResponse
-	err := json.Unmarshal(noSpaceLine, &geminiResponse)
-	if err != nil {
-		errChan <- ErrorToGeminiErr(err)
-		return
-	}
-
-	if geminiResponse.ErrorInfo != nil {
-		cleaningError(geminiResponse.ErrorInfo, h.key)
-		errChan <- geminiResponse.ErrorInfo
-		return
-	}
-	if geminiResponse.UsageMetadata == nil {
-		dataChan <- rawStr
-		return
-	}
-
-	usage := ConvertOpenAIUsage(geminiResponse.UsageMetadata, firstNonEmpty(geminiResponse.ModelVersion, geminiResponse.Model))
-
-	usage.MergeProviderAttribution(h.Usage.ResponseModel, h.Usage.ServiceTier)
-	applyGeminiUsageRequirements(&usage, h.RequireCachedContent, h.RequireInputImage)
-	*h.Usage = usage
-
-	dataChan <- rawStr
 }
