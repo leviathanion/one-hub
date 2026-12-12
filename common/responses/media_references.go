@@ -9,11 +9,7 @@ func MediaResourceReferences(body map[string]any, operation string) []ResourceRe
 		addReference(&refs, "custom_voice", "voice.id", object(body["voice"])["id"])
 	case "chat":
 		addReference(&refs, "custom_voice", "audio.voice.id", object(object(body["audio"])["voice"])["id"])
-		for _, ref := range InputResourceReferences(body["messages"]) {
-			if ref.Kind == "chat_audio" {
-				refs = append(refs, ref)
-			}
-		}
+		refs = append(refs, ChatMessageResourceReferences(body["messages"])...)
 	case "images":
 		// JSON image operations name these input slots explicitly. Their URLs,
 		// inline data and unknown union members are not interpreted as IDs.

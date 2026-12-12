@@ -8,12 +8,14 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"one-api/common/config"
 	"one-api/common/logger"
 	"one-api/common/requestctx"
+	"one-api/common/responsesws"
 	"one-api/middleware"
 	"one-api/model"
 	"one-api/relay/relay_util"
@@ -58,6 +60,9 @@ func TestResourceRequestOwnerRoutingPreservesRawEnvelope(t *testing.T) {
 	seedRequestResource(t, "conversation", "conv_a", 1, 7)
 	for _, test := range []struct{ name, operation, body string }{
 		{"responses file", "responses", "{ \"input\" : [{\"role\":\"user\",\"content\":[{\"type\":\"input_file\",\"file_id\":\"file_a\"}]}],\"unknown\": {\"number\":1.00e+9,\"union\":[true,{}]} }"},
+		{"user audio", "responses", `{"input":[{"role":"user","content":[{"type":"input_audio","file_id":"file_a","future":1.0e8}]}]}`},
+		{"user video", "responses", `{"input":[{"type":"message","role":"user","content":[{"type":"input_video_reference","file_id":"file_a"}]}]}`},
+		{"computer screenshot", "responses", `{"input":[{"type":"computer_call_output","output":{"type":"computer_screenshot","file_id":"file_a"}}]}`},
 		{"conversation string", "responses", `{"conversation":"conv_a","input":"hello","future":{"x":1}}`},
 		{"conversation object and file", "responses", `{"conversation":{"id":"conv_a","future":7},"input":[{"type":"input_file","file_id":"file_a"}]}`},
 		{"chat file", "chat", `{"messages":[{"role":"user","content":[{"type":"file","file":{"file_id":"file_a","future":true}}]}]}`},
@@ -92,6 +97,7 @@ func TestResourceRequestRejectsOwnerConflictsAndUnauthorizedReferences(t *testin
 	setupRelayTestDB(t, &model.ResourceOwner{})
 	seedRequestResource(t, "file", "file_a", 1, 7)
 	seedRequestResource(t, "file", "file_b", 1, 8)
+	seedRequestResource(t, "file", "file_other", 2, 7)
 	seedRequestResource(t, "conversation", "conv_other", 2, 9)
 	for _, test := range []struct {
 		name, body, code string
@@ -99,6 +105,10 @@ func TestResourceRequestRejectsOwnerConflictsAndUnauthorizedReferences(t *testin
 	}{
 		{"mixed channels", `{"input":[{"type":"input_file","file_id":"file_a"},{"type":"input_file","file_id":"file_b"}]}`, "resource_channel_conflict", 0},
 		{"another user", `{"conversation":"conv_other"}`, "resource_not_found", 0},
+		{"other user's audio", `{"input":[{"role":"user","content":[{"type":"input_audio","file_id":"file_other"}]}]}`, "resource_not_found", 0},
+		{"unknown video", `{"input":[{"role":"user","content":[{"type":"input_video_reference","file_id":"file_missing"}]}]}`, "resource_not_found", 0},
+		{"screenshot channel conflict", `{"input":[{"type":"computer_call_output","output":{"type":"computer_screenshot","file_id":"file_a"}}]}`, "resource_channel_conflict", 8},
+		{"additional hosted tool", `{"input":[{"type":"additional_tools","tools":[{"type":"file_search","vector_store_ids":["vs"]}]}]}`, "unsupported_capability", 0},
 		{"unknown", `{"input":[{"type":"input_file","file_id":"file_missing"}]}`, "resource_not_found", 0},
 		{"explicit pin conflict", `{"input":[{"type":"input_file","file_id":"file_a"}]}`, "resource_channel_conflict", 8},
 	} {
@@ -111,6 +121,45 @@ func TestResourceRequestRejectsOwnerConflictsAndUnauthorizedReferences(t *testin
 				t.Fatalf("code=%v want=%s", code, test.code)
 			}
 		})
+	}
+}
+
+func TestResponsesWSFirstCreateRejectsUnownedAudioBeforeOpen(t *testing.T) {
+	setupRelayTestDB(t, &model.ResourceOwner{})
+	frame, err := responsesws.ParseRawResponsesCreateFrame([]byte(`{"type":"response.create","model":"gpt-5","input":[{"role":"user","content":[{"type":"input_audio","file_id":"missing"}]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	actor := NewResponsesWSSessionActor(resourceRequestContext(nil, 1))
+	t.Cleanup(func() { actor.close("test_cleanup"); actor.waitStartedGoroutines() })
+	actor.handleFirstTurnSetup(ResponsesWSEventFirstTurnSetup{Frame: frame})
+	result := readResponsesWSEvent(t, actor).(ResponsesWSEventFirstTurnOpenResult)
+	actor.handleFirstTurnOpenResult(result)
+	if result.OpenResult != nil || result.Err == nil || result.Err.Code != "resource_not_authorized" {
+		t.Fatalf("open=%v err=%v", result.OpenResult, result.Err)
+	}
+}
+
+func TestResponsesWSInputResourcesCheckedBeforeSend(t *testing.T) {
+	actor, session, conn := newSteeringTestActor(t, 1000)
+	if err := model.DB.AutoMigrate(&model.ResourceOwner{}); err != nil {
+		t.Fatal(err)
+	}
+	seedRequestResource(t, "file", "another_channel", 1, 18)
+	for _, tc := range []struct{ payload, code string }{
+		{`{"type":"response.create","model":"gpt-5","store":false,"input":[{"role":"user","content":[{"type":"input_video_reference","file_id":"another_channel"}]}]}`, "resource_channel_conflict"},
+		{`{"type":"response.inject","response_id":"resp_parent","input":[{"type":"computer_call_output","output":{"file_id":"missing"}}]}`, "resource_not_found"},
+		{`{"type":"response.steer","previous_response_id":"resp_parent","input":[{"type":"additional_tools","tools":[{"type":"code_interpreter"}]}]}`, "unsupported_capability"},
+	} {
+		actor.handleClientFrame(responsesWSTestClientTextFrame([]byte(tc.payload)))
+		if got, _ := conn.lastWrite.Load().(string); !strings.Contains(got, tc.code) {
+			t.Fatalf("expected %s, got %s", tc.code, got)
+		}
+	}
+	select {
+	case req := <-session.requests:
+		t.Fatalf("unauthorized frame reached upstream: %s", req.Frame.Payload())
+	default:
 	}
 }
 

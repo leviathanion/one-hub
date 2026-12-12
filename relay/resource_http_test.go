@@ -190,7 +190,7 @@ func TestResourceHTTPUploadCompleteBindsDerivedFile(t *testing.T) {
 }
 
 func TestResourceHTTPConversationReferencesChooseOwnerChannel(t *testing.T) {
-	raw := `{"items":[{"type":"message","role":"user","content":[{"type":"input_file","file_id":"file_input"}]},{"type":"tool_search_output","tools":[{"type":"function","name":"f","parameters":{"properties":{"file_id":{"type":"string"}}}}]}],"future":null}`
+	raw := `{"items":[{"type":"message","role":"user","content":[{"type":"input_file","extension":1e999,"file_id":"file_input"}]},{"type":"tool_search_output","tools":[{"type":"function","name":"f","parameters":{"properties":{"file_id":{"type":"string"}}}}]}],"future":null}`
 	channel, calls := setupResourceHTTPTest(t, func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		if string(body) != raw {
@@ -310,10 +310,13 @@ func TestResourceHTTPParentItemsRejectCrossChannelReferences(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedResourceHTTPOwner(t, &second, "file", "file_other_channel", 101)
-	ctx, recorder := resourceHTTPContext("POST", "/v1/conversations/conv_parent/items", strings.NewReader(`{"items":[{"type":"message","role":"user","content":[{"type":"input_file","file_id":"file_other_channel"}]}]}`))
-	ResourceRelay(ctx)
-	if recorder.Code != 400 || calls.Load() != 0 {
-		t.Fatalf("response=%d %s calls=%d", recorder.Code, recorder.Body, calls.Load())
+	for _, kind := range []string{"input_file", "input_audio", "input_video_reference"} {
+		body := `{"items":[{"type":"message","role":"user","content":[{"type":"` + kind + `","extension":1e999,"file_id":"file_other_channel"}]}]}`
+		ctx, recorder := resourceHTTPContext("POST", "/v1/conversations/conv_parent/items", strings.NewReader(body))
+		ResourceRelay(ctx)
+		if recorder.Code != 400 || !strings.Contains(recorder.Body.String(), "resource_channel_conflict") || calls.Load() != 0 {
+			t.Fatalf("%s response=%d %s calls=%d", kind, recorder.Code, recorder.Body, calls.Load())
+		}
 	}
 }
 

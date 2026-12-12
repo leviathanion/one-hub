@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"one-api/common/config"
+	commonresponses "one-api/common/responses"
 	"one-api/model"
 	"one-api/providers"
 	providersBase "one-api/providers/base"
@@ -23,9 +24,6 @@ func boolPointer(value bool) *bool { return &value }
 
 func TestStoredChatSupportIsAnAdapterCapability(t *testing.T) {
 	request := &types.ChatCompletionRequest{Model: "gpt-4o", Store: boolPointer(true)}
-	if err := validateChatSupportedSurface(request, nil); err != nil {
-		t.Fatal(err)
-	}
 	fields := map[string]json.RawMessage{"model": json.RawMessage(`"gpt-4o"`), "store": json.RawMessage(`true`), "messages": json.RawMessage(`[]`)}
 	gate := requireChatChannelCompatibility(request.Model, request, fields)
 	if err := gate(&model.Channel{Type: config.ChannelTypeOpenAI}); err != nil {
@@ -418,6 +416,38 @@ func TestValidateResponsesSupportedSurfaceSavedPromptErrorIsActionable(t *testin
 	}
 }
 
+func TestResourceCapabilityChecksIgnoreLargeExtensionNumbers(t *testing.T) {
+	tools := json.RawMessage(`[{"type":"function","parameters":{"maximum":1e999}},{"type":"file_search","vector_store_ids":["vs_1"]}]`)
+	raw := map[string]json.RawMessage{"tools": tools}
+	assertCapabilityGateError(t, validateResourceSurface(tools, commonresponses.ToolResourceReferences), "vector_store_ids")
+	assertCapabilityGateError(t, validateResponsesSupportedSurface(&types.OpenAIResponsesRequest{}, raw, responsesOperationCreate), "vector_store_ids")
+
+	input := map[string]json.RawMessage{"input": json.RawMessage(`[{"type":"additional_tools","tools":` + string(tools) + `}]`)}
+	assertCapabilityGateError(t, validateResponsesSupportedSurface(&types.OpenAIResponsesRequest{}, input, responsesOperationCreate), "vector_store_ids")
+}
+
+func TestResourceCapabilityChecksPreserveOpaqueExtensions(t *testing.T) {
+	for _, number := range []string{"9007199254740993", "1e999"} {
+		messages := `[{"role":"user","content":"hi","extension":{"n":` + number + `,"type":"container_reference","container_id":"opaque"}}]`
+		body := `{"model":"gpt-4o","messages":` + messages + `}`
+		r := NewRelayChat(resourceRequestContext([]byte(body), 1))
+		if err := r.setRequest(); err != nil {
+			t.Fatalf("扩展字段影响资源检查 %s: %v", number, err)
+		}
+		if string(r.rawEnvelope.Raw) != body {
+			t.Fatalf("资源检查改写了原始消息 %s", r.rawEnvelope.Raw)
+		}
+	}
+}
+
+func TestResourceCapabilityChecksRejectMalformedJSON(t *testing.T) {
+	for _, tools := range []string{`[{"type":"function","maximum":1e999}`, `[] {}`} {
+		if err := validateResourceSurface(json.RawMessage(tools), commonresponses.ToolResourceReferences); err == nil {
+			t.Fatalf("接受了无效 JSON %s", tools)
+		}
+	}
+}
+
 func TestValidateResponsesSupportedSurfaceKeepsInlineAndLocalTools(t *testing.T) {
 	raw := map[string]json.RawMessage{
 		"input": json.RawMessage(`[{"type":"message","content":[{"type":"input_file","file_data":"data:application/pdf;base64,AA==","filename":"a.pdf"}]}]`),
@@ -469,7 +499,8 @@ func TestResponsesWSAdapterSupportOnlyRejectsMappingForCurrentModel(t *testing.T
 
 func TestSupportedSurfacePreservesUnknownServiceTier(t *testing.T) {
 	for _, serviceTier := range []string{"", "auto", "default", "flex", "fast", "priority", "scale", "provider_future_tier"} {
-		if err := validateChatSupportedSurface(&types.ChatCompletionRequest{ServiceTier: serviceTier}, nil); err != nil {
+		request := &types.ChatCompletionRequest{Model: "gpt-4o", ServiceTier: serviceTier}
+		if err := assessChatCapabilityForTest(&model.Channel{Type: config.ChannelTypeOpenAI}, request.Model, request); err != nil {
 			t.Fatalf("Chat service tier %q belongs to the upstream: %v", serviceTier, err)
 		}
 		if err := validateResponsesSupportedSurface(&types.OpenAIResponsesRequest{ServiceTier: serviceTier}, nil, responsesOperationCreate); err != nil {

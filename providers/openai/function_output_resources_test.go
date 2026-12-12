@@ -11,11 +11,19 @@ import (
 	"one-api/model"
 )
 
-func TestResponsesEffectiveFunctionOutputAuthorization(t *testing.T) {
-	for _, kind := range []string{"input_file", "input_image"} {
-		t.Run(kind, func(t *testing.T) {
+func TestResponsesEffectiveInputResourceAuthorization(t *testing.T) {
+	for _, tc := range []struct{ name, item string }{
+		{"function file", `{"type":"function_call_output","call_id":"call_1","output":[{"type":"input_file","file_id":"file_injected"}]}`},
+		{"function image", `{"type":"function_call_output","call_id":"call_1","output":[{"type":"input_image","file_id":"file_injected"}]}`},
+		{"custom tool file", `{"type":"custom_tool_call_output","call_id":"call_1","output":[{"type":"input_file","file_id":"file_injected"}]}`},
+		{"audio", `{"role":"user","content":[{"type":"input_audio","file_id":"file_injected"}]}`},
+		{"video", `{"role":"user","content":[{"type":"input_video_reference","file_id":"file_injected"}]}`},
+		{"screenshot", `{"type":"computer_call_output","output":{"type":"computer_screenshot","file_id":"file_injected"}}`},
+		{"additional tool mask", `{"type":"additional_tools","tools":[{"type":"image_generation","input_image_mask":{"file_id":"file_injected"}}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			proxy := ""
-			custom := `{"overwrite":true,"input":[{"type":"function_call_output","call_id":"call_1","output":[{"type":"` + kind + `","file_id":"file_injected"}]}]}`
+			custom := `{"overwrite":true,"input":[` + tc.item + `]}`
 			provider := CreateOpenAIProvider(&model.Channel{
 				Type: config.ChannelTypeOpenAI, Key: "test", Proxy: &proxy, CustomParameter: &custom,
 			}, "https://api.openai.com")

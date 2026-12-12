@@ -106,8 +106,8 @@ func ResourceRelay(c *gin.Context) {
 			renderResourceError(c, "cannot inspect resource reference envelope within local capacity", "unsupported_resource_envelope", http.StatusBadRequest)
 			return
 		}
-		var fields map[string]any
-		if err := json.Unmarshal(projection, &fields); err != nil {
+		fields, err := decodeResourceProjection[map[string]any](projection)
+		if err != nil {
 			renderResourceError(c, "invalid JSON resource envelope", "invalid_request", http.StatusBadRequest)
 			return
 		}

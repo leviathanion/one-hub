@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"one-api/common"
@@ -29,7 +30,9 @@ func (p *OpenAIProvider) authorizeMediaRequestBody(req *http.Request, relayMode 
 		return common.ErrorWrapperLocal(err, "read_request_body_failed", http.StatusInternalServerError)
 	}
 	var body map[string]any
-	if json.Unmarshal(raw, &body) != nil {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if decoder.Decode(&body) != nil {
 		return nil
 	}
 	refs := commonresponses.ProtocolResourceReferences(body, operation)

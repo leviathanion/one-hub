@@ -87,18 +87,6 @@ func UnsupportedCapabilityUnlessSpecifiedChannel(param, message string) gin.Hand
 	}
 }
 
-func validateChatSupportedSurface(request *types.ChatCompletionRequest, raw map[string]json.RawMessage) error {
-	if err := validateUnimplementedInputResources(raw["messages"]); err != nil {
-		return err
-	}
-	if tools, ok := raw["tools"]; ok {
-		if err := validateResponsesToolsSurface(tools); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func validateChatToResponsesRepresentability(request *types.ChatCompletionRequest, fields map[string]json.RawMessage) error {
 	if request == nil {
 		return newCapabilityGateError("request", "chat request cannot be represented as a Responses request")
@@ -636,15 +624,10 @@ func validateResponsesSupportedSurface(request *types.OpenAIResponsesRequest, ra
 			return newCapabilityGateError("multi_agent", "multi_agent is not supported by responses compact")
 		}
 	}
-	if value, ok := raw["tools"]; ok {
-		if err := validateResponsesToolsSurface(value); err != nil {
-			return err
-		}
-	}
-	if err := validateUnimplementedInputResources(raw["input"]); err != nil {
+	if err := validateResourceSurface(raw["tools"], commonresponses.ToolResourceReferences); err != nil {
 		return err
 	}
-	return nil
+	return validateResourceSurface(raw["input"], commonresponses.InputResourceReferences)
 }
 
 func validateResponsesPromptSurface(prompt any) error {
@@ -675,31 +658,22 @@ func isJSONNull(raw json.RawMessage) bool {
 
 // These gates describe local resource capabilities. Authorization of supported
 // references runs with the current principal before routing and on the effective body.
-func validateUnimplementedInputResources(raw json.RawMessage) error {
-	var value any
-	if json.Unmarshal(raw, &value) != nil {
+func validateResourceSurface(raw json.RawMessage, extract func(any) []commonresponses.ResourceReference) error {
+	if isJSONNull(raw) {
 		return nil
 	}
-	return validateUnimplementedResources(commonresponses.InputResourceReferences(value))
-}
-
-func validateUnimplementedResources(refs []commonresponses.ResourceReference) error {
-	for _, ref := range refs {
+	value, err := decodeResourceProjection[any](raw)
+	if err != nil {
+		return err
+	}
+	for _, ref := range extract(value) {
 		switch ref.Kind {
-		case "file", "conversation", "chat_audio":
+		case "file", "conversation":
 			continue
 		}
 		return newCapabilityGateError(ref.Path, fmt.Sprintf("%s requires an implemented %s owner", ref.Path, ref.Kind))
 	}
 	return nil
-}
-
-func validateResponsesToolsSurface(raw json.RawMessage) error {
-	var value any
-	if json.Unmarshal(raw, &value) != nil {
-		return nil
-	}
-	return validateUnimplementedResources(commonresponses.ToolResourceReferences(value))
 }
 
 func requireChatChannelCompatibility(modelName string, request *types.ChatCompletionRequest, fields map[string]json.RawMessage) requestChannelCapability {
@@ -712,7 +686,7 @@ func requireChatChannelCompatibility(modelName string, request *types.ChatComple
 		if err != nil {
 			return &capabilityGateError{message: "channel has invalid request transform configuration", status: http.StatusServiceUnavailable}
 		}
-		if err := validateChatSupportedSurface(effectiveRequest, effectiveFields); err != nil {
+		if err := validateResourceSurface(effectiveFields["tools"], commonresponses.ToolResourceReferences); err != nil {
 			return err
 		}
 		if err := validateOnlyChatEffectiveRequest(channel, effectiveRequest); err != nil {

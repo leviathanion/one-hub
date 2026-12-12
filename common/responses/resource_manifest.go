@@ -26,58 +26,83 @@ func addReference(out *[]ResourceReference, kind, path string, value any) {
 // string/object tool outputs and JSON schemas are opaque business data.
 func InputResourceReferences(value any) []ResourceReference {
 	var refs []ResourceReference
-	var visit func(any)
-	visit = func(value any) {
-		if items, ok := value.([]any); ok {
-			for _, item := range items {
-				visit(item)
-			}
-			return
-		}
-		item := object(value)
-		if item == nil {
-			return
-		}
-		kind := resourceTag(item["type"])
-		switch kind {
+	addPart := func(part map[string]any, role string) {
+		switch resourceTag(part["type"]) {
 		case "input_file", "input_image":
-			addReference(&refs, "file", "file_id", item["file_id"])
-		case "file": // Chat file content part.
-			addReference(&refs, "file", "file.file_id", object(item["file"])["file_id"])
-		case "message", "":
-			if kind == "message" || resourceTag(item["role"]) != "" {
-				visit(item["content"])
-				if resourceTag(item["role"]) == "assistant" {
-					addReference(&refs, "chat_audio", "audio.id", object(item["audio"])["id"])
-				}
+			addReference(&refs, "file", "file_id", part["file_id"])
+		case "input_audio", "input_video_reference":
+			if role == "user" {
+				addReference(&refs, "file", "content.file_id", part["file_id"])
 			}
-		case "tool_search_output":
+		}
+	}
+	for _, raw := range normalizeResourceItems(value) {
+		item := object(raw)
+		switch kind := resourceTag(item["type"]); kind {
+		case "message", "":
+			role := resourceTag(item["role"])
+			if kind == "" && role == "" {
+				continue
+			}
+			parts, _ := item["content"].([]any)
+			for _, raw := range parts {
+				addPart(object(raw), role)
+			}
+		case "computer_call_output":
+			output := object(item["output"])
+			outputType, present := output["type"]
+			if !present || resourceTag(outputType) == "computer_screenshot" {
+				addReference(&refs, "file", "output.file_id", output["file_id"])
+			}
+		case "additional_tools", "tool_search_output":
 			refs = append(refs, ToolResourceReferences(item["tools"])...)
-		case "function_call_output":
+		case "function_call_output", "custom_tool_call_output":
 			// Only the content-array form has protocol-defined resource slots.
 			// Do not recurse through arbitrary objects or unknown content parts.
-			if parts, ok := item["output"].([]any); ok {
-				for _, raw := range parts {
-					part := object(raw)
-					switch resourceTag(part["type"]) {
-					case "input_file", "input_image":
-						addReference(&refs, "file", "output.file_id", part["file_id"])
-					}
+			parts, _ := item["output"].([]any)
+			for _, raw := range parts {
+				part := object(raw)
+				switch resourceTag(part["type"]) {
+				case "input_file", "input_image":
+					addReference(&refs, "file", "output.file_id", part["file_id"])
 				}
 			}
 		case "container_reference":
 			addReference(&refs, "container", "container_id", item["container_id"])
 		case "skill_reference":
 			addReference(&refs, "skill", "skill_id", item["skill_id"])
+		default:
+			addPart(item, "")
 		}
 	}
-	visit(value)
+	return refs
+}
+
+func ChatMessageResourceReferences(value any) []ResourceReference {
+	var refs []ResourceReference
+	for _, raw := range normalizeResourceItems(value) {
+		message := object(raw)
+		role := resourceTag(message["role"])
+		if role == "" {
+			continue
+		}
+		parts, _ := message["content"].([]any)
+		for _, raw := range parts {
+			part := object(raw)
+			if resourceTag(part["type"]) == "file" {
+				addReference(&refs, "file", "file.file_id", object(part["file"])["file_id"])
+			}
+		}
+		if role == "assistant" {
+			addReference(&refs, "chat_audio", "audio.id", object(message["audio"])["id"])
+		}
+	}
 	return refs
 }
 
 func ToolResourceReferences(value any) []ResourceReference {
 	var refs []ResourceReference
-	for _, raw := range normalizeResourceTools(value) {
+	for _, raw := range normalizeResourceItems(value) {
 		tool := object(raw)
 		switch resourceTag(tool["type"]) {
 		case "namespace":
@@ -90,7 +115,7 @@ func ToolResourceReferences(value any) []ResourceReference {
 			}
 		case "code_interpreter":
 			refs = append(refs, ResourceReference{Kind: "container", ID: resourceID(tool["container"]), Path: "container"})
-			for _, id := range normalizeResourceTools(object(tool["container"])["file_ids"]) {
+			for _, id := range normalizeResourceItems(object(tool["container"])["file_ids"]) {
 				addReference(&refs, "file", "container.file_ids", id)
 			}
 		case "image_generation":
@@ -103,7 +128,12 @@ func ToolResourceReferences(value any) []ResourceReference {
 			case "container_auto":
 				refs = append(refs, ResourceReference{Kind: "container", Path: "environment"})
 			}
-			refs = append(refs, InputResourceReferences(environment["skills"])...)
+			for _, raw := range normalizeResourceItems(environment["skills"]) {
+				skill := object(raw)
+				if resourceTag(skill["type"]) == "skill_reference" {
+					addReference(&refs, "skill", "skill_id", skill["skill_id"])
+				}
+			}
 		}
 	}
 	return refs
@@ -117,7 +147,7 @@ func ExtractAccountScopedResourceReferences(body map[string]any) []ResourceRefer
 		addReference(&conversation, "conversation", "conversation.id", object(body["conversation"])["id"])
 	}
 	refs := InputResourceReferences(body["input"])
-	refs = append(refs, InputResourceReferences(body["messages"])...)
+	refs = append(refs, ChatMessageResourceReferences(body["messages"])...)
 	refs = append(refs, ToolResourceReferences(body["tools"])...)
 	return append(refs, conversation...)
 }
@@ -130,9 +160,9 @@ func ValidateNoAccountScopedResources(body map[string]any) error {
 	return nil
 }
 
-func normalizeResourceTools(value any) []any {
+func normalizeResourceItems(value any) []any {
 	switch typed := value.(type) {
-	case nil:
+	case nil, string:
 		return nil
 	case []any:
 		return typed
