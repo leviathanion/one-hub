@@ -223,23 +223,52 @@ func resolveTestRealtimeBinding(c *gin.Context) (*runtimesession.Binding, bool) 
 	return currentCodexExecutionSessions().Resolve(bindingKey)
 }
 
-func TestCodexRealtimeBootstrapMessageDetection(t *testing.T) {
-	payload := []byte(`{"type":"session.created","session":{"id":"execution-session-456"}}`)
-	if !isCodexRealtimeBootstrapMessage(wsconn.TextMessage, payload) {
-		t.Fatal("expected Codex realtime bootstrap detector to match session.created events")
+func TestCodexRealtimeSupplierIdentityAndTerminal(t *testing.T) {
+	for _, tc := range []struct {
+		raw, eventType, id, reason string
+	}{
+		{`{"type":"session.created","session":"opaque"}`, "session.created", "", ""},
+		{`{"type":"response.completed","response":{"id":"resp_supplier","status":"completed"}}`, "response.completed", "resp_supplier", "response.completed"},
+		{`{"type":"response.completed","response":{"id":"resp_supplier","status":"completed"},"RESPONSE_ID":"trace"}`, "response.completed", "resp_supplier", "response.completed"},
+		{`{"type":"error","response":{"id":"resp_error"}}`, "error", "resp_error", "error"},
+		{`{"type":"error","response":{"id":"resp_error","status":429,"ID":"trace"},"TYPE":"diagnostic"}`, "error", "resp_error", "error"},
+		{`{"type":"error","response_id":"resp_direct","response":{"status":429},"RESPONSE":{"id":"trace"}}`, "error", "resp_direct", "error"},
+		{`{"type":"error","response_id":"resp_direct"}`, "error", "resp_direct", "error"},
+		{`{"type":"error","response_id":"resp_direct","code":429}`, "error", "resp_direct", "error"},
+		{`{"type":"error","code":429,"response":{"id":" resp_nested "}}`, "error", " resp_nested ", "error"},
+		{`{"type":"error","response_id":null,"response":{"id":"resp_nested"}}`, "error", "resp_nested", "error"},
+		{`{"type":"error","response_id":"resp_direct","response":{"id":null}}`, "error", "resp_direct", "error"},
+		{`{"type":"error"}`, "error", "", ""},
+		{`{"type":"error","code":400}`, "error", "", ""},
+		{`{"type":`, "", "", ""},
+	} {
+		ev := parseCodexSupplierMessage(wsconn.TextMessage, []byte(tc.raw))
+		if ev.Type != tc.eventType || ev.ResponseID != tc.id || ev.terminalReason != tc.reason {
+			t.Fatalf("事件解析异常 %s，type=%q id=%q reason=%q", tc.raw, ev.Type, ev.ResponseID, ev.terminalReason)
+		}
+	}
+	ev := parseCodexSupplierMessage(wsconn.BinaryMessage, []byte(`{"type":"response.completed","response":{"id":"resp_binary"}}`))
+	if usage, err := ev.observeUsage(nil); ev.Type != "" || ev.ResponseID != "" || ev.terminalReason != "" || usage != nil || err != nil {
+		t.Fatalf("二进制帧不应产生响应证据，usage=%+v err=%v", usage, err)
 	}
 }
 
-func TestCodexRealtimeHandlerLogsMalformedJSONAndContinues(t *testing.T) {
-	provider := &CodexProvider{}
-	shouldContinue, usage, newMessage, err := provider.handleCodexSupplierMessage(wsconn.TextMessage, []byte(`{"type":`), nil)
-	if err != nil {
-		t.Fatalf("expected malformed provider JSON to be ignored without handler error, got %v", err)
+func TestCodexRealtimeUnrelatedSupplierFramesAreDeliveryOnly(t *testing.T) {
+	for _, raw := range []string{
+		`{"type":"error","response_id":"resp_a","response":{"id":"resp_b"}}`,
+		`{"type":"response.future","response_id":"resp_a","response":{"id":"resp_a","status":"completed","usage":{"input_tokens":42}}}`,
+		`{"type":"response.steer.accepted","response_id":"resp_a"}`,
+		`{"type":"response.output_item.done","response_id":null,"item":{"id":"s","type":"web_search_call","status":"completed","action":{"type":"search"}}}`,
+	} {
+		event, outbound := (codexWSFrame{messageType: wsconn.TextMessage, payload: []byte(raw)}).inspect(nil)
+		usage, err := event.observeUsage(newCodexTurnUsageAccumulator())
+		if err != nil || usage != nil || event.lifecycle || outbound.terminal || string(outbound.payload) != raw {
+			t.Fatalf("未关联帧应原样交付，frame=%s usage=%+v err=%v", raw, usage, err)
+		}
 	}
-	if !shouldContinue || usage != nil || newMessage != nil {
-		t.Fatalf("expected malformed provider JSON to be ignored, continue=%v usage=%+v message=%s", shouldContinue, usage, string(newMessage))
-	}
+}
 
+func TestCodexSupplierPayloadSnippetBound(t *testing.T) {
 	longPayload := []byte(strings.Repeat("x", codexSupplierMalformedPayloadLogLimit+8))
 	snippet := codexSupplierPayloadSnippet(longPayload)
 	if len(snippet) <= codexSupplierMalformedPayloadLogLimit || !strings.Contains(snippet, "truncated") {
@@ -248,7 +277,6 @@ func TestCodexRealtimeHandlerLogsMalformedJSONAndContinues(t *testing.T) {
 }
 
 func TestCodexRealtimeHandlerExtractsUsageOnTerminalResponseEvents(t *testing.T) {
-	provider := &CodexProvider{}
 	testCases := []struct {
 		name    string
 		payload []byte
@@ -277,15 +305,9 @@ func TestCodexRealtimeHandlerExtractsUsageOnTerminalResponseEvents(t *testing.T)
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			shouldContinue, usage, newMessage, err := provider.handleCodexSupplierMessage(wsconn.TextMessage, testCase.payload, newCodexTurnUsageAccumulator())
+			usage, err := parseCodexSupplierMessage(wsconn.TextMessage, testCase.payload).observeUsage(newCodexTurnUsageAccumulator())
 			if err != nil {
 				t.Fatalf("expected no handler error, got %v", err)
-			}
-			if !shouldContinue {
-				t.Fatalf("expected stream to continue")
-			}
-			if newMessage != nil {
-				t.Fatalf("expected passthrough without rewriting")
 			}
 			if usage == nil {
 				t.Fatalf("expected usage to be extracted")
@@ -298,7 +320,6 @@ func TestCodexRealtimeHandlerExtractsUsageOnTerminalResponseEvents(t *testing.T)
 }
 
 func TestCodexRealtimeHandlerPreservesToolCallExtraBillingOnTerminalResponses(t *testing.T) {
-	provider := &CodexProvider{}
 	payload := []byte(`{
 		"type":"response.done",
 		"response":{
@@ -309,12 +330,9 @@ func TestCodexRealtimeHandlerPreservesToolCallExtraBillingOnTerminalResponses(t 
 		}
 	}`)
 
-	shouldContinue, usage, _, err := provider.handleCodexSupplierMessage(wsconn.TextMessage, payload, newCodexTurnUsageAccumulator())
+	usage, err := parseCodexSupplierMessage(wsconn.TextMessage, payload).observeUsage(newCodexTurnUsageAccumulator())
 	if err != nil {
 		t.Fatalf("expected no handler error, got %v", err)
-	}
-	if !shouldContinue {
-		t.Fatal("expected terminal response to keep the stream alive")
 	}
 	if usage == nil {
 		t.Fatal("expected usage to be extracted")
@@ -352,12 +370,9 @@ func TestCodexRealtimeHandlerDoesNotSynthesizeMissingTerminalUsage(t *testing.T)
 		}
 	}`)
 
-	shouldContinue, usage, _, err := provider.handleCodexSupplierMessage(wsconn.TextMessage, payload, accumulator)
+	usage, err := parseCodexSupplierMessage(wsconn.TextMessage, payload).observeUsage(accumulator)
 	if err != nil {
 		t.Fatalf("expected no handler error, got %v", err)
-	}
-	if !shouldContinue {
-		t.Fatal("expected terminal response to keep the stream alive")
 	}
 	if usage == nil || usage.InputTokens <= 0 || usage.OutputTokens != 0 || usage.TotalTokens != usage.InputTokens || usage.ProviderTokenEvidence {
 		t.Fatalf("provider-missing terminal content produced token evidence: %+v", usage)
@@ -372,18 +387,11 @@ func TestCodexRealtimeHandlerDoesNotSynthesizeMissingTerminalUsage(t *testing.T)
 }
 
 func TestCodexRealtimeHandlerIgnoresUsageOnNonTerminalResponseEvents(t *testing.T) {
-	provider := &CodexProvider{}
 	payload := []byte(`{"type":"response.created","response":{"status":"in_progress","usage":{"input_tokens":3,"output_tokens":5,"total_tokens":8}}}`)
 
-	shouldContinue, usage, newMessage, err := provider.handleCodexSupplierMessage(wsconn.TextMessage, payload, newCodexTurnUsageAccumulator())
+	usage, err := parseCodexSupplierMessage(wsconn.TextMessage, payload).observeUsage(newCodexTurnUsageAccumulator())
 	if err != nil {
 		t.Fatalf("expected no handler error, got %v", err)
-	}
-	if !shouldContinue {
-		t.Fatalf("expected stream to continue")
-	}
-	if newMessage != nil {
-		t.Fatalf("expected passthrough without rewriting")
 	}
 	if usage != nil {
 		t.Fatalf("expected non-terminal usage snapshot to be ignored, got %+v", usage)
@@ -1740,8 +1748,31 @@ func TestCodexManagedRealtimeRejectsConcurrentResponseCreate(t *testing.T) {
 }
 
 func TestCodexManagedRealtimeReplacesWebsocketAfterConnectionScopedProviderError(t *testing.T) {
+	t.Run("unbound", func(t *testing.T) {
+		testCodexConnectionScopedError(t, "", `{"type":"error","code":"upstream_failed","message":"upstream failed"}`)
+	})
+	t.Run("different response", func(t *testing.T) {
+		testCodexConnectionScopedError(t, "resp_current", `{"type":"error","response":{"id":"resp_other","usage":{"input_tokens":1,"output_tokens":5}},"code":"upstream_failed"}`)
+	})
+	t.Run("numeric code without response", func(t *testing.T) {
+		testCodexConnectionScopedError(t, "resp_current", `{"type":"error","code":429}`)
+	})
+	t.Run("null response ID", func(t *testing.T) {
+		testCodexConnectionScopedError(t, "resp_current", `{"type":"error","response_id":null,"code":"rate_limit_exceeded","status":429}`)
+	})
+	t.Run("numeric code with different response", func(t *testing.T) {
+		testCodexConnectionScopedError(t, "resp_current", `{"type":"error","response_id":"resp_other","code":429}`)
+	})
+	t.Run("HTTP diagnostics", func(t *testing.T) {
+		testCodexConnectionScopedError(t, "resp_current", `{"type":"error","code":"rate_limit_exceeded","message":"try later","response":{"status":429,"headers":{"retry-after":"30"}}}`)
+	})
+}
+
+func testCodexConnectionScopedError(t *testing.T, boundID, errorFrame string) {
+	t.Helper()
 	var connections atomic.Int32
 	firstConnectionClosed := make(chan struct{}, 1)
+	created := fmt.Sprintf(`{"type":"response.created","response":{"id":%q,"status":"in_progress"}}`, boundID)
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, ok := acceptCodexRealtimeTestConn(t, w, r)
@@ -1757,7 +1788,12 @@ func TestCodexManagedRealtimeReplacesWebsocketAfterConnectionScopedProviderError
 		}
 
 		if connectionID == 1 {
-			if err := conn.WriteMessage(wsconn.TextMessage, []byte(`{"type":"error","code":"upstream_failed","message":"upstream failed"}`)); err != nil {
+			if boundID != "" {
+				if err := conn.WriteMessage(wsconn.TextMessage, []byte(created)); err != nil {
+					return
+				}
+			}
+			if err := conn.WriteMessage(wsconn.TextMessage, []byte(errorFrame)); err != nil {
 				return
 			}
 			_, _, _ = conn.ReadMessage()
@@ -1789,17 +1825,26 @@ func TestCodexManagedRealtimeReplacesWebsocketAfterConnectionScopedProviderError
 	defer session.Detach("test_close")
 	defer cleanupCodexManagedSession(t, provider, "gpt-5")
 
+	recorder := &recordingTurnObserver{}
+	session.SetTurnObserverFactory(func() runtimesession.TurnObserver { return recorder })
 	createEvent := []byte(`{"type":"response.create","event_id":"evt_error","model":"gpt-5","input":"hello"}`)
 	if err := session.SendClient(context.Background(), codexTestTextFrame(createEvent)); err != nil {
 		t.Fatalf("expected first websocket dispatch to succeed, got %v", err)
 	}
 
-	_, payload, _, _, err := codexTestRecv(context.Background(), session)
-	if err != nil {
-		t.Fatalf("expected provider error event after first dispatch, got %v", err)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if boundID != "" {
+		if _, payload, _, _, err := codexTestRecv(ctx, session); err != nil || string(payload) != created {
+			t.Fatalf("未收到当前响应的创建帧，payload=%s err=%v", payload, err)
+		}
 	}
-	if got := string(payload); !containsAll(got, "upstream_failed") {
-		t.Fatalf("expected provider error event payload, got %q", got)
+	_, payload, usage, _, err := codexTestRecv(ctx, session)
+	if err != nil || string(payload) != errorFrame || usage != nil {
+		t.Fatalf("错误帧交付或计费异常，payload=%s usage=%+v err=%v", payload, usage, err)
+	}
+	if final := recorder.lastPayload(); recorder.finalizeCount() != 1 || final.LastResponseID != boundID || final.TerminationReason != "provider_connection_error" || recorder.observeCount() != 0 {
+		t.Fatalf("连接级错误未按原响应身份收尾，final=%+v", final)
 	}
 
 	select {
@@ -1981,10 +2026,8 @@ func TestCodexRealtimeErrorFromOpenAIErrorFallsBackWhenCodeIsNil(t *testing.T) {
 
 func TestCodexManagedRealtimeRecvPrefersBufferedFramesAfterAttachmentClose(t *testing.T) {
 	attachment := newCodexAttachment()
-	if ok := enqueueCodexOutbound(attachment, codexRealtimeOutbound{
-		messageType: wsconn.TextMessage,
-		payload:     []byte(`{"type":"response.completed"}`),
-	}); !ok {
+	_, terminal := (codexWSFrame{messageType: wsconn.TextMessage, payload: []byte(`{"type":"response.completed"}`)}).inspect(nil)
+	if ok := enqueueCodexOutbound(attachment, terminal); !ok {
 		t.Fatal("expected outbound frame to enqueue before attachment close")
 	}
 	attachment.close()
@@ -2050,10 +2093,8 @@ func TestEnqueueCodexOutboundReservesTerminalWhenOrdinaryQueueIsFull(t *testing.
 		t.Fatal("expected first outbound enqueue to succeed")
 	}
 
-	if ok := enqueueCodexOutbound(attachment, codexRealtimeOutbound{
-		messageType: wsconn.TextMessage,
-		payload:     []byte(`{"type":"response.completed"}`),
-	}); !ok {
+	_, terminal := (codexWSFrame{messageType: wsconn.TextMessage, payload: []byte(`{"type":"response.completed"}`)}).inspect(nil)
+	if ok := enqueueCodexOutbound(attachment, terminal); !ok {
 		t.Fatal("accepted terminal was dropped when the ordinary queue was full")
 	}
 	first := recvCodexAttachmentOutbound(t, attachment)

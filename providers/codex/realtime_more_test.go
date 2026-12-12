@@ -129,37 +129,28 @@ func TestCodexRealtimeHelperFunctionsAndCompatibilityHeaders(t *testing.T) {
 		t.Fatal("expected cancelled response status to be treated as terminal")
 	}
 
-	if usage := codexSupplierUsageEvent(nil, nil); usage != nil {
-		t.Fatalf("expected nil supplier response usage input to stay nil, got %+v", usage)
-	}
-	if usage := codexSupplierUsageEvent(&types.OpenAIResponsesResponses{Status: types.ResponseStatusCancelled}, nil); usage != nil {
-		t.Fatalf("expected cancelled supplier responses without usage not to emit usage events, got %+v", usage)
-	}
-
-	if shouldContinue, usage, rewritten, err := provider.handleCodexSupplierMessage(wsconn.BinaryMessage, []byte("ignored"), nil); !shouldContinue || usage != nil || rewritten != nil || err != nil {
-		t.Fatalf("expected non-text supplier messages to be ignored, continue=%v usage=%+v rewritten=%v err=%v", shouldContinue, usage, rewritten, err)
-	}
-	if shouldContinue, usage, rewritten, err := provider.handleCodexSupplierMessage(wsconn.TextMessage, []byte("bad-json"), nil); !shouldContinue || usage != nil || rewritten != nil || err != nil {
-		t.Fatalf("expected invalid supplier json to be ignored, continue=%v usage=%+v rewritten=%v err=%v", shouldContinue, usage, rewritten, err)
-	}
-	if shouldContinue, usage, rewritten, err := provider.handleCodexSupplierMessage(wsconn.TextMessage, []byte(`{"type":"error"}`), nil); !shouldContinue || usage != nil || rewritten != nil || err != nil {
-		t.Fatalf("expected provider error events to pass through unchanged, continue=%v usage=%+v rewritten=%v err=%v", shouldContinue, usage, rewritten, err)
+	for _, raw := range []string{
+		`{"type":"response.done"}`,
+		`{"type":"response.cancelled","response":{"status":"cancelled"}}`,
+	} {
+		if usage, err := parseCodexSupplierPayload([]byte(raw)).observeUsage(nil); err != nil || usage != nil {
+			t.Fatalf("无用量的结束事件产生了用量 %+v err=%v", usage, err)
+		}
 	}
 
 	nestedErrorPayload := []byte(`{"type":"error","status":429,"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"slow down","param":"model"},"response":{"id":"resp_error_1"}}`)
-	shouldContinue, usage, rewritten, err := provider.handleCodexSupplierMessage(wsconn.TextMessage, nestedErrorPayload, nil)
-	if !shouldContinue || usage != nil || rewritten != nil || err != nil {
-		t.Fatalf("expected nested provider error event to pass through unchanged, continue=%v usage=%+v rewritten=%v err=%v", shouldContinue, usage, rewritten, err)
-	}
 	detail := codexSupplierErrorDetailFromPayload(nil, nestedErrorPayload)
 	if detail.Type != "rate_limit_error" || detail.Code != "rate_limit_exceeded" || detail.Message != "slow down" {
 		t.Fatalf("expected nested provider error detail to be preserved for logging, got %+v", detail)
 	}
 
 	sensitiveErrorPayload := []byte(`{"type":"error","error":{"message":"authorization=Bearer supplier-secret","access_token":"provider-secret","account_id":"acct-secret","organization_id":"org-secret","project_id":"proj-secret","tenant_id":"tenant-secret","secret":"shared-secret","credential":"shared-credential","credentials":"shared-credentials"},"response":{"id":"resp_error_2"}}`)
-	shouldContinue, usage, rewritten, err = provider.handleCodexSupplierMessage(wsconn.TextMessage, sensitiveErrorPayload, nil)
-	if !shouldContinue || usage != nil || rewritten != nil || err != nil {
-		t.Fatalf("观察器不应改写交付数据: continue=%v usage=%+v rewritten=%s err=%v", shouldContinue, usage, rewritten, err)
+	for _, payload := range [][]byte{[]byte("bad-json"), []byte(`{"type":"error"}`), nestedErrorPayload, sensitiveErrorPayload} {
+		original := string(payload)
+		usage, err := parseCodexSupplierMessage(wsconn.TextMessage, payload).observeUsage(nil)
+		if usage != nil || err != nil || string(payload) != original {
+			t.Fatalf("错误帧不应改写或产生计费，usage=%+v err=%v", usage, err)
+		}
 	}
 }
 

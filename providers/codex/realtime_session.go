@@ -53,6 +53,7 @@ type codexRealtimeOutbound struct {
 	credentials   *providerresponse.CredentialSnapshot
 	messageType   wsconn.MessageType
 	payload       []byte
+	terminal      bool
 	providerClose *runtimerealtime.ProviderClose
 	usage         *types.UsageEvent
 	origin        runtimerealtime.RealtimePayloadOrigin
@@ -129,6 +130,17 @@ type codexWSFrame struct {
 	messageType wsconn.MessageType
 	payload     []byte
 	credit      *runtimerealtime.ByteCredit
+}
+
+func (f codexWSFrame) inspect(credentials *providerresponse.CredentialSnapshot) (*codexSupplierEvent, codexRealtimeOutbound) {
+	event := parseCodexSupplierMessage(f.messageType, f.payload)
+	return event, codexRealtimeOutbound{
+		credentials: credentials,
+		messageType: f.messageType,
+		payload:     f.payload,
+		terminal:    event.terminalReason != "" || event.Type == types.EventTypeError,
+		origin:      runtimerealtime.RealtimePayloadOriginProvider,
+	}
 }
 
 func (f *codexWSFrame) release() {
@@ -616,7 +628,6 @@ func (s *codexManagedRealtimeSession) SendClient(ctx context.Context, frame runt
 			return err
 		}
 
-		s.exec.LastResponseID = ""
 		s.exec.Inflight = true
 		s.exec.State = runtimesession.SessionStateActive
 		now := time.Now()
@@ -1554,8 +1565,9 @@ func (p *CodexProvider) startRealtimeWSReaderLocked(exec *runtimesession.Executi
 				return
 			}
 			frame.release()
-			messageType, payload := frame.messageType, frame.payload
-			terminal, lastResponseID, terminationReason := inspectCodexSupplierMessage(messageType, payload)
+			event, outbound := frame.inspect(credentials)
+			lastResponseID, terminationReason := event.ResponseID, event.terminalReason
+			terminal := terminationReason != ""
 
 			var (
 				accumulator                   *codexTurnUsageAccumulator
@@ -1565,6 +1577,9 @@ func (p *CodexProvider) startRealtimeWSReaderLocked(exec *runtimesession.Executi
 				providerInitiatedAdmissionErr error
 				shouldContinueLoop            = true
 				shouldSkipBootstrap           bool
+				unrelatedFrame                bool
+				connectionError               bool
+				attachment                    *codexAttachment
 			)
 			func() {
 				exec.Lock()
@@ -1579,31 +1594,58 @@ func (p *CodexProvider) startRealtimeWSReaderLocked(exec *runtimesession.Executi
 				if checkBootstrap {
 					currentState.skipBootstrapConn = nil
 				}
-				if checkBootstrap && isCodexRealtimeBootstrapMessage(messageType, payload) {
+				if checkBootstrap && event.Type == types.EventTypeSessionCreated {
 					exec.Touch(time.Now())
 					shouldSkipBootstrap = true
 					return
 				}
-				if !exec.Inflight && currentState.turnObserverFactory != nil && lastResponseID != "" && lastResponseID != exec.LastResponseID {
+				bound := currentState.turnLastResponseID
+				// 同一响应可连续收到 completed 和 done。仅保留上一轮的 ID。
+				previous := lastResponseID != "" && lastResponseID == exec.LastResponseID
+				if !previous && codexSupplierErrorIsConnectionScoped(event.Type == types.EventTypeError, lastResponseID, bound) {
+					// 陌生错误关闭连接，当前轮仍以原先确认的身份收尾。
+					connectionError = true
+					lastResponseID = ""
+					return
+				}
+				foreign := exec.Inflight && bound != "" && lastResponseID != "" && lastResponseID != bound
+				canStart := event.lifecycle && lastResponseID != "" && currentState.turnObserverFactory != nil
+				if previous || foreign || !exec.Inflight && !canStart {
+					unrelatedFrame = true
+					attachment = currentState.attachment
+					return
+				}
+				if !exec.Inflight {
 					beginCodexTurnLocked(currentState, time.Now(), context.Background())
 					exec.Inflight = true
 					exec.State = runtimesession.SessionStateActive
 					armCodexTurnReadTimeoutLocked(exec, currentState)
 					providerInitiated = true
 					providerInitiatedObserver = currentState.turnObserver
+					admission = runtimesession.TurnAdmission{
+						Models:    currentState.turnModels,
+						WorkID:    fmt.Sprintf("response:%d", currentState.turnSeq),
+						SessionID: exec.SessionID,
+					}
 				}
 				accumulator = currentState.turnAccumulator
-				admission = runtimesession.TurnAdmission{
-					Models:    currentState.turnModels,
-					WorkID:    fmt.Sprintf("response:%d", currentState.turnSeq),
-					SessionID: exec.SessionID,
-				}
 			}()
 			if !shouldContinueLoop {
 				return
 			}
 			if shouldSkipBootstrap {
 				continue
+			}
+			if unrelatedFrame {
+				if attachment != nil && !enqueueCodexOutbound(attachment, outbound) {
+					cleanupCodexExecutionSession(exec)
+					return
+				}
+				continue
+			}
+			if event.Type == types.EventTypeError && logger.DebugEnabled() {
+				detail := codexSupplierErrorDetailFromPayload(&event.OpenAIResponsesStreamResponses, frame.payload)
+				logger.SysDebug(codexSupplierErrorLogMessage(detail, frame.payload))
 			}
 			if providerInitiated {
 				providerInitiatedAdmissionErr = runtimesession.ObserveProviderInitiatedTurn(providerInitiatedObserver, admission)
@@ -1612,18 +1654,13 @@ func (p *CodexProvider) startRealtimeWSReaderLocked(exec *runtimesession.Executi
 				}
 			}
 
-			shouldContinue, usage, newMessage, handlerErr := p.handleCodexSupplierMessage(messageType, payload, accumulator)
-			if newMessage != nil {
-				payload = newMessage
-			}
-			topLevelError := codexSupplierPayloadIsTopLevelError(payload)
+			usage, handlerErr := event.observeUsage(accumulator)
+			outbound.usage = usage
 			receivedAt := time.Now()
 
-			var attachment *codexAttachment
 			var turnObserver runtimesession.TurnObserver
 			var finalizePayload runtimesession.TurnFinalizePayload
 			var ownsConn bool
-			var connectionError bool
 			var connectionErrorConn codexClearedWebsocket
 			func() {
 				exec.Lock()
@@ -1633,15 +1670,14 @@ func (p *CodexProvider) startRealtimeWSReaderLocked(exec *runtimesession.Executi
 				if ownsConn {
 					attachment = currentState.attachment
 					turnObserver = currentState.turnObserver
-					if handlerErr != nil || providerInitiatedAdmissionErr != nil || codexSupplierErrorIsConnectionScoped(topLevelError, lastResponseID, currentState.turnLastResponseID) {
+					if connectionError || handlerErr != nil || providerInitiatedAdmissionErr != nil {
 						connectionError = true
 						terminal = false
 						connectionErrorConn = clearCodexManagedWebsocketLocked(currentState)
 					}
 					armCodexTurnReadTimeoutLocked(exec, currentState)
 					markCodexTurnFirstResponseLocked(currentState, receivedAt)
-					if lastResponseID != "" {
-						exec.LastResponseID = lastResponseID
+					if lastResponseID != "" && (event.lifecycle || event.Type == types.EventTypeError) {
 						currentState.turnLastResponseID = lastResponseID
 					}
 					if usage != nil {
@@ -1703,14 +1739,8 @@ func (p *CodexProvider) startRealtimeWSReaderLocked(exec *runtimesession.Executi
 				}
 				codexMaybeDeleteDetachedExecutionSession(exec, "detached_ephemeral_session")
 				if attachment != nil {
-					_ = enqueueCodexOutbound(attachment, codexRealtimeOutbound{
-						credentials: credentials,
-						messageType: messageType,
-						payload:     payload,
-						usage:       usage,
-						origin:      runtimerealtime.RealtimePayloadOriginProvider,
-						err:         codexRealtimeTurnUsageError(usageErr),
-					})
+					outbound.err = codexRealtimeTurnUsageError(usageErr)
+					_ = enqueueCodexOutbound(attachment, outbound)
 				}
 				return
 			}
@@ -1736,26 +1766,15 @@ func (p *CodexProvider) startRealtimeWSReaderLocked(exec *runtimesession.Executi
 						credentials: credentials,
 						messageType: wsconn.TextMessage,
 						payload:     errorPayload,
+						terminal:    true,
 						origin:      runtimerealtime.RealtimePayloadOriginProxyLocal,
 					})
 				}
 				return
 			}
-			if !shouldContinue {
+			if attachment != nil && !enqueueCodexOutbound(attachment, outbound) {
+				cleanupCodexExecutionSession(exec)
 				return
-			}
-
-			if attachment != nil {
-				if !enqueueCodexOutbound(attachment, codexRealtimeOutbound{
-					credentials: credentials,
-					messageType: messageType,
-					payload:     payload,
-					usage:       usage,
-					origin:      runtimerealtime.RealtimePayloadOriginProvider,
-				}) {
-					cleanupCodexExecutionSession(exec)
-					return
-				}
 			}
 			if providerInitiatedAdmissionErr != nil || finalResult.StopFutureWork {
 				if attachment != nil {
@@ -1779,20 +1798,11 @@ func (p *CodexProvider) startRealtimeWSReaderLocked(exec *runtimesession.Executi
 	}()
 }
 
-func codexSupplierPayloadIsTopLevelError(payload []byte) bool {
-	var envelope struct {
-		Type string `json:"type"`
-	}
-	return json.Unmarshal(payload, &envelope) == nil && strings.TrimSpace(envelope.Type) == types.EventTypeError
-}
-
 func codexSupplierErrorIsConnectionScoped(topLevelError bool, eventResponseID, turnResponseID string) bool {
 	if !topLevelError {
 		return false
 	}
-	eventResponseID = strings.TrimSpace(eventResponseID)
-	turnResponseID = strings.TrimSpace(turnResponseID)
-	return eventResponseID == "" || turnResponseID != "" && eventResponseID != turnResponseID
+	return strings.TrimSpace(eventResponseID) == "" || turnResponseID != "" && eventResponseID != turnResponseID
 }
 
 func codexRealtimeOutboundFromCloseInfo(info wsconn.CloseInfo) codexRealtimeOutbound {
@@ -2242,29 +2252,7 @@ func waitCodexAttachmentCapacity(waitCh <-chan struct{}, timerC <-chan time.Time
 }
 
 func codexRealtimeOutboundClosureRelevant(outbound codexRealtimeOutbound) bool {
-	if outbound.usage != nil || outbound.err != nil || outbound.providerClose != nil {
-		return true
-	}
-	if outbound.messageType != wsconn.TextMessage || len(outbound.payload) == 0 {
-		return false
-	}
-	terminal, _, _ := inspectCodexSupplierPayload(outbound.payload)
-	if terminal {
-		return true
-	}
-	var envelope struct {
-		Type string `json:"type"`
-	}
-	return json.Unmarshal(outbound.payload, &envelope) == nil && strings.TrimSpace(envelope.Type) == types.EventTypeError
-}
-
-func isCodexRealtimeBootstrapMessage(messageType wsconn.MessageType, payload []byte) bool {
-	// wsconn.MessageType belongs at this Realtime websocket boundary. Adapters
-	// that already own framing call isCodexSupplierBootstrapPayload directly.
-	if messageType != wsconn.TextMessage {
-		return false
-	}
-	return isCodexSupplierBootstrapPayload(payload)
+	return outbound.terminal || outbound.usage != nil || outbound.err != nil || outbound.providerClose != nil
 }
 
 func beginCodexTurnLocked(state *codexManagedRuntimeState, now time.Time, bases ...context.Context) {
@@ -2493,15 +2481,6 @@ func codexRealtimeTurnUsageError(err error) error {
 	}
 	event = types.NewErrorEvent("", "system_error", "system_error", message)
 	return runtimerealtime.NewClientPayloadError(event, []byte(event.Error()))
-}
-
-func inspectCodexSupplierMessage(messageType wsconn.MessageType, payload []byte) (bool, string, string) {
-	// wsconn.MessageType belongs at the concrete websocket boundary. Adapters
-	// that already own framing should call inspectCodexSupplierPayload directly.
-	if messageType != wsconn.TextMessage {
-		return false, "", ""
-	}
-	return inspectCodexSupplierPayload(payload)
 }
 
 func (p *CodexProvider) prepareCodexRealtimeCreatePayload(payload []byte, models runtimesession.ModelBinding) (string, *types.OpenAIResponsesRequest, []byte, error) {

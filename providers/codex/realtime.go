@@ -455,13 +455,11 @@ func applyCodexExecutionSessionHeader(headers *codexHeaderBag, sessionID string)
 	}
 }
 
-func (p *CodexProvider) handleCodexSupplierMessage(messageType wsconn.MessageType, message []byte, accumulator *codexTurnUsageAccumulator) (bool, *types.UsageEvent, []byte, error) {
-	// wsconn.MessageType belongs at the concrete websocket boundary. Adapters
-	// that already own framing should call handleCodexSupplierPayload directly.
+func parseCodexSupplierMessage(messageType wsconn.MessageType, payload []byte) *codexSupplierEvent {
 	if messageType != wsconn.TextMessage {
-		return true, nil, nil, nil
+		return &codexSupplierEvent{}
 	}
-	return p.handleCodexSupplierPayload(message, accumulator)
+	return parseCodexSupplierPayload(payload)
 }
 
 func (p *CodexProvider) getPassthroughRealtimeHeader(key string) string {
