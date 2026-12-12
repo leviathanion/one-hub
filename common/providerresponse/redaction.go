@@ -42,53 +42,58 @@ func sanitizeErrorEnvelope(raw []byte, knownError bool, credentials []string) ([
 	if !ok {
 		return raw, false
 	}
-	var edits []errorJSONEdit
-	var eventType string
-	wrapped := false
+	hasErrorField := false
+	var responseErrors []errorJSONField
 	stringErrorDiagnostic := false
 	for _, field := range fields {
-		if field.name == "code" && !bytes.Equal(raw[field.start:field.end], []byte("null")) {
-			stringErrorDiagnostic = true
+		value := raw[field.start:field.end]
+		switch field.name {
+		case "type":
+			var eventType string
+			if json.Unmarshal(value, &eventType) == nil && strings.EqualFold(strings.TrimSpace(eventType), "error") {
+				knownError = true
+			}
+		case "error":
+			hasErrorField = true
+		case "response":
+			children, _ := errorJSONFields(value)
+			for _, child := range children {
+				if strings.EqualFold(child.name, "error") {
+					responseErrors = append(responseErrors, errorJSONField{child.name, field.start + child.start, field.start + child.end})
+				}
+			}
+		case "code":
+			stringErrorDiagnostic = !bytes.Equal(value, []byte("null"))
+		}
+	}
+	if knownError && !hasErrorField && len(responseErrors) == 0 {
+		return sanitizeErrorObject(raw, credentials)
+	}
+
+	// 有包装层时只处理嵌套错误和已声明的顶层诊断，保留其他同级扩展。
+	var edits []errorJSONEdit
+	redact := func(field errorJSONField) {
+		if safe, changed := sanitizeErrorValue(raw[field.start:field.end], field.name, credentials); changed {
+			edits = append(edits, errorJSONEdit{field.start, field.end, safe})
 		}
 	}
 	for _, field := range fields {
 		value := raw[field.start:field.end]
 		switch field.name {
-		case "type":
-			_ = json.Unmarshal(value, &eventType)
 		case "error":
-			wrapped = true
 			// OAuth 的 error 字符串是协议码；带独立 code 的形态则以 error 承载诊断。
-			if value[0] == '{' || value[0] == '[' {
-				if safe, changed := sanitizeErrorObject(value, credentials); changed {
-					edits = append(edits, errorJSONEdit{field.start, field.end, safe})
-				}
-			} else if value[0] == '"' && stringErrorDiagnostic {
-				var message string
-				if json.Unmarshal(value, &message) == nil {
-					if safe := SanitizeErrorText(message, credentials...); safe != message {
-						encoded, _ := json.Marshal(safe)
-						edits = append(edits, errorJSONEdit{field.start, field.end, encoded})
-					}
-				}
+			if value[0] == '{' || value[0] == '[' || value[0] == '"' && stringErrorDiagnostic {
+				redact(field)
 			}
 		case "response":
-			wrapped = true
-			children, valid := errorJSONFields(value)
-			if !valid {
-				continue
+			for _, child := range responseErrors {
+				redact(child)
 			}
-			for _, child := range children {
-				if strings.EqualFold(child.name, "error") {
-					if safe, changed := sanitizeErrorObject(value[child.start:child.end], credentials); changed {
-						edits = append(edits, errorJSONEdit{field.start + child.start, field.start + child.end, safe})
-					}
-				}
+		default:
+			if knownError && (field.name == "message" || sensitiveErrorField(field.name)) {
+				redact(field)
 			}
 		}
-	}
-	if !wrapped && (knownError || strings.EqualFold(strings.TrimSpace(eventType), "error")) {
-		return sanitizeErrorObject(raw, credentials)
 	}
 	return applyErrorJSONEdits(raw, edits)
 }
@@ -122,6 +127,10 @@ func errorJSONFields(raw []byte) ([]errorJSONField, bool) {
 }
 
 func sanitizeErrorObject(raw []byte, credentials []string) ([]byte, bool) {
+	return sanitizeErrorValue(raw, "", credentials)
+}
+
+func sanitizeErrorValue(raw []byte, field string, credentials []string) ([]byte, bool) {
 	if len(raw) > maxErrorRedactionBytes {
 		return raw, false
 	}
@@ -184,7 +193,7 @@ func sanitizeErrorObject(raw []byte, credentials []string) ([]byte, bool) {
 		}
 		return err == nil
 	}
-	if !walk(0, "") {
+	if !walk(0, field) {
 		return raw, false
 	}
 	if _, err := decoder.ReadToken(); err != io.EOF {
