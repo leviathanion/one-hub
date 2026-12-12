@@ -136,9 +136,7 @@ func NewPricedQuota(c *gin.Context, billingModel string, promptTokens int) (*Quo
 		return nil, fmt.Errorf("no price policy matches model %q", billingModel)
 	}
 	quota := NewQuota(c, billingModel, promptTokens)
-	quota.price = cloneQuotaPrice(*price)
-	quota.inputRatio = quota.price.GetInput() * quota.groupRatio
-	quota.outputRatio = quota.price.GetOutput() * quota.groupRatio
+	quota.price = *price
 	return quota, nil
 }
 

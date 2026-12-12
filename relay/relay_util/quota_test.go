@@ -123,12 +123,10 @@ func newTieredQuotaForTest(t *testing.T) *Quota {
 	model.PricingInstance = &model.Pricing{Prices: prices, Match: match}
 	t.Cleanup(func() { model.PricingInstance = originalPricing })
 	return &Quota{
-		modelName:   price.Model,
-		price:       price,
-		groupName:   useQuotaTestGroup(t),
-		groupRatio:  1,
-		inputRatio:  price.Input,
-		outputRatio: price.Output,
+		modelName:  price.Model,
+		price:      price,
+		groupName:  useQuotaTestGroup(t),
+		groupRatio: 1,
 	}
 }
 
@@ -205,12 +203,10 @@ func TestTimesQuotaIgnoresTierAndLongContextRateRules(t *testing.T) {
 				Output: 15,
 			}
 			quota := &Quota{
-				modelName:   price.Model,
-				price:       price,
-				groupName:   groupName,
-				groupRatio:  1,
-				inputRatio:  price.Input,
-				outputRatio: price.Output,
+				modelName:  price.Model,
+				price:      price,
+				groupName:  groupName,
+				groupRatio: 1,
 			}
 
 			got := mustEvaluateProviderQuota(t, quota, &types.Usage{
@@ -220,6 +216,10 @@ func TestTimesQuotaIgnoresTierAndLongContextRateRules(t *testing.T) {
 			})
 			if want := 2500; got != want {
 				t.Fatalf("expected fixed times price to remain %d quota, got %d", want, got)
+			}
+			meta := quota.GetLogMeta(nil)
+			if meta["billing_input_multiplier"] != 1.0 || meta["billing_output_multiplier"] != 1.0 || meta["token_billing"] != nil {
+				t.Fatalf("按次价不应应用 Token 倍率 %+v", meta)
 			}
 		})
 	}
@@ -310,8 +310,8 @@ func TestQuotaOriginalModelBillingUsesCurrentCompleteRequestPricePolicy(t *testi
 	if got != 13 {
 		t.Fatalf("expected original model base, cache, and flex policy to remain authoritative, got %d", got)
 	}
-	if quota.settlementModel != "tiered-model" || quota.settlementPrice == nil || quota.settlementPrice.Model != "tiered-model" {
-		t.Fatalf("expected settlement metadata to retain original model policy, model=%q price=%+v", quota.settlementModel, quota.settlementPrice)
+	if policy := quota.settlementPolicy; policy == nil || policy.modelName != "tiered-model" || policy.price.Model != "tiered-model" {
+		t.Fatalf("原模型的结算策略未保留 %+v", policy)
 	}
 }
 

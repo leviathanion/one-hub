@@ -24,7 +24,7 @@ func TestOpenAICacheWriteRatioAndRuleFallback(t *testing.T) {
 	}}}
 	got := rules.Evaluate(PriceRuleFacts{ServiceTier: "ultrafast"})
 	require.Empty(t, got.Diagnostics)
-	require.Equal(t, 1.5, got.For("ttl_30m_tokens", true))
-	require.Zero(t, got.For("ttl_12h_tokens", true))
-	require.Equal(t, input, got.For("ephemeral_1h_input_tokens", true))
+	require.Equal(t, 1.5, got.For("ttl_30m_tokens", true).InexactFloat64())
+	require.Zero(t, got.For("ttl_12h_tokens", true).InexactFloat64())
+	require.Equal(t, input, got.For("ephemeral_1h_input_tokens", true).InexactFloat64())
 }

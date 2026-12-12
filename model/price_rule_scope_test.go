@@ -32,9 +32,9 @@ func TestPriceRulesRejectOverlappingEnumsAndRanges(t *testing.T) {
 	}
 	var rules PriceRateRules
 	require.NoError(t, json.Unmarshal([]byte(`{"version":2,"long_context":[{"id":"a","when":{"input_tokens":{"gt":100,"lte":200}},"multipliers":{"all":2}},{"id":"b","when":{"input_tokens":{"gt":200}},"multipliers":{"all":3}}]}`), &rules))
-	assert.Equal(t, 2.0, rules.Evaluate(PriceRuleFacts{InputTokens: utils.GetPointer(200)}).Input)
-	assert.Equal(t, 3.0, rules.Evaluate(PriceRuleFacts{InputTokens: utils.GetPointer(201)}).Input)
+	assert.Equal(t, 2.0, rules.Evaluate(PriceRuleFacts{InputTokens: utils.GetPointer(200)}).Input.InexactFloat64())
+	assert.Equal(t, 3.0, rules.Evaluate(PriceRuleFacts{InputTokens: utils.GetPointer(201)}).Input.InexactFloat64())
 	slices.Reverse(rules.LongContext)
-	assert.Equal(t, 2.0, rules.Evaluate(PriceRuleFacts{InputTokens: utils.GetPointer(200)}).Input)
-	assert.Equal(t, 3.0, rules.Evaluate(PriceRuleFacts{InputTokens: utils.GetPointer(201)}).Input)
+	assert.Equal(t, 2.0, rules.Evaluate(PriceRuleFacts{InputTokens: utils.GetPointer(200)}).Input.InexactFloat64())
+	assert.Equal(t, 3.0, rules.Evaluate(PriceRuleFacts{InputTokens: utils.GetPointer(201)}).Input.InexactFloat64())
 }

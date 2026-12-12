@@ -38,12 +38,10 @@ func componentTestQuota(t *testing.T) *Quota {
 	}}
 	t.Cleanup(func() { model.PricingInstance = originalPricing })
 	return &Quota{
-		modelName:   "gpt-5",
-		groupName:   useComponentTestGroup(t),
-		price:       model.Price{Model: "gpt-5", Type: model.TokensPriceType, Input: 1, Output: 1},
-		groupRatio:  1,
-		inputRatio:  1,
-		outputRatio: 1,
+		modelName:  "gpt-5",
+		groupName:  useComponentTestGroup(t),
+		price:      model.Price{Model: "gpt-5", Type: model.TokensPriceType, Input: 1, Output: 1},
+		groupRatio: 1,
 	}
 }
 
@@ -129,7 +127,6 @@ func TestUsageComponentsPriceProviderOperationCountForTimesPrice(t *testing.T) {
 		groupName:  useComponentTestGroup(t),
 		price:      model.Price{Model: "imagen", Type: model.TimesPriceType, Input: 2},
 		groupRatio: 1,
-		inputRatio: 2,
 	}
 	usage := &types.Usage{}
 	usage.MarkProviderOperationUnits(3)
@@ -188,7 +185,7 @@ func TestUsageComponentsUseCurrentPriceAtSettlement(t *testing.T) {
 	quota := &Quota{
 		modelName: "request-model", price: model.Price{Model: "request-model", Type: model.TokensPriceType, Input: 1, Output: 1},
 		groupName:  useComponentTestGroup(t),
-		groupRatio: 1, inputRatio: 1, outputRatio: 1,
+		groupRatio: 1,
 	}
 	pricing.Prices["actual-model"].Input = 99
 	usage := &types.Usage{PromptTokens: 10, TotalTokens: 10, ResponseModel: "actual-model"}
@@ -249,8 +246,8 @@ func TestUsageComponentsDoNotUseConflictingAttributionForDependentPrices(t *test
 			t.Fatalf("independent component %q was not retained: %+v", name, decision.Components)
 		}
 	}
-	if quota.settlementModel != "request-model" || quota.settlementPrice == nil || quota.settlementPrice.Input != 1 {
-		t.Fatalf("conflicting actual model reached price policy: model=%q price=%+v", quota.settlementModel, quota.settlementPrice)
+	if meta := quota.GetLogMeta(usage); meta["billing_model"] != "request-model" || meta["input_ratio"] != 1.0 {
+		t.Fatalf("归属冲突时采用了响应模型价格 %+v", meta)
 	}
 	if !quota.billingDiagnostics[imageGenerationConservativePriceDiagnostic] {
 		t.Fatalf("conservative image pricing diagnostic was lost: %+v", quota.billingDiagnostics)
@@ -345,8 +342,8 @@ func TestUsageComponentsConflictDiagnosticsDoNotAuthorizeDependentComponents(t *
 		statuses["unit:"+previewKey] != PriceComponentConflictingEvidence {
 		t.Fatalf("component dependencies were not isolated: %+v", decision.Components)
 	}
-	if quota.settlementTier != "default" {
-		t.Fatalf("conflicting tier reached price policy: %q", quota.settlementTier)
+	if tier := quota.GetLogMeta(usage)["effective_service_tier"]; tier != "default" {
+		t.Fatalf("归属冲突时采用了响应服务档位 %v", tier)
 	}
 }
 

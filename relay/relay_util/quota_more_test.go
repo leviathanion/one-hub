@@ -160,8 +160,6 @@ func TestQuotaComputationMetadataAndRealtimeHelpers(t *testing.T) {
 		routingGroupSource: groupctx.RoutingGroupSourceBackupGroup,
 		isBackupGroup:      true,
 		groupRatio:         1.5,
-		inputRatio:         1.5,
-		outputRatio:        2.5,
 		affinityMeta:       map[string]any{"channel_affinity_hit": true},
 		extraBillingData:   map[string]ExtraBillingData{"web_search": {ServiceType: types.APIToolTypeWebSearchPreview, CallCount: 1, Price: 0.01}},
 		userAgent:          "Codex/1.2",
@@ -225,7 +223,7 @@ func TestQuotaComputationMetadataAndRealtimeHelpers(t *testing.T) {
 		t.Fatalf("expected empty extra billing to clear metadata, got %+v", quota.extraBillingData)
 	}
 
-	timesQuota := &Quota{modelName: "times-model", price: model.Price{Model: "times-model", Type: model.TimesPriceType, Input: 1.25}, groupRatio: 1, inputRatio: 1.25}
+	timesQuota := &Quota{modelName: "times-model", price: model.Price{Model: "times-model", Type: model.TimesPriceType, Input: 1.25}, groupRatio: 1}
 	useCurrentQuotaPrice(t, timesQuota, timesQuota.price)
 	timesUsage := &types.Usage{}
 	timesUsage.MarkProviderOperationUnits(1)
@@ -236,11 +234,9 @@ func TestQuotaComputationMetadataAndRealtimeHelpers(t *testing.T) {
 
 func TestQuotaBillsExtraBillingWithoutTokenUsage(t *testing.T) {
 	quota := &Quota{
-		modelName:   "gpt-5",
-		price:       model.Price{Type: model.TokensPriceType, Input: 1, Output: 1},
-		groupRatio:  1,
-		inputRatio:  1,
-		outputRatio: 1,
+		modelName:  "gpt-5",
+		price:      model.Price{Type: model.TokensPriceType, Input: 1, Output: 1},
+		groupRatio: 1,
 	}
 	useCurrentQuotaPrice(t, quota, quota.price)
 	usage := &types.Usage{ExtraBilling: map[string]types.ExtraBilling{
@@ -268,11 +264,9 @@ func TestQuotaTokenAndPriceArithmeticSaturatesInsteadOfWrapping(t *testing.T) {
 	maxInt := int(^uint(0) >> 1)
 	extraRatios := datatypes.NewJSONType(map[string]float64{config.UsageExtraInputAudio: 2})
 	quota := &Quota{
-		modelName:   "overflow-test",
-		price:       model.Price{Type: model.TokensPriceType, Input: 1, Output: 1, ExtraRatios: &extraRatios},
-		groupRatio:  1,
-		inputRatio:  1,
-		outputRatio: 1,
+		modelName:  "overflow-test",
+		price:      model.Price{Type: model.TokensPriceType, Input: 1, Output: 1, ExtraRatios: &extraRatios},
+		groupRatio: 1,
 	}
 	useCurrentQuotaPrice(t, quota, quota.price)
 	usage := &types.Usage{
@@ -299,11 +293,9 @@ func TestQuotaReservationArithmeticSaturatesInsteadOfBypassingAdmission(t *testi
 func TestQuotaKeepsFractionalExtraTokenMultiplierUntilFinalRounding(t *testing.T) {
 	extraRatios := datatypes.NewJSONType(map[string]float64{config.UsageExtraCacheWrite: 1.5})
 	quota := &Quota{
-		modelName:   "fractional-extra-token-test",
-		price:       model.Price{Type: model.TokensPriceType, Input: 1, Output: 1, ExtraRatios: &extraRatios},
-		groupRatio:  1,
-		inputRatio:  1,
-		outputRatio: 1,
+		modelName:  "fractional-extra-token-test",
+		price:      model.Price{Type: model.TokensPriceType, Input: 1, Output: 1, ExtraRatios: &extraRatios},
+		groupRatio: 1,
 	}
 	useCurrentQuotaPrice(t, quota, quota.price)
 	usage := &types.Usage{
@@ -318,11 +310,9 @@ func TestQuotaKeepsFractionalExtraTokenMultiplierUntilFinalRounding(t *testing.T
 func TestQuotaPricesTranscriptionTokenAndDurationDimensions(t *testing.T) {
 	extraRatios := datatypes.NewJSONType(map[string]float64{config.UsageExtraInputAudioTranscription: 4})
 	quota := &Quota{
-		modelName:   "transcription-test",
-		price:       model.Price{Type: model.TokensPriceType, Input: 1, Output: 1, ExtraRatios: &extraRatios},
-		groupRatio:  1,
-		inputRatio:  1,
-		outputRatio: 1,
+		modelName:  "transcription-test",
+		price:      model.Price{Type: model.TokensPriceType, Input: 1, Output: 1, ExtraRatios: &extraRatios},
+		groupRatio: 1,
 	}
 	useCurrentQuotaPrice(t, quota, quota.price)
 	tokenUsage := &types.UsageEvent{Source: types.UsageSourceInputAudioTranscription, BillingBasis: types.UsageBillingBasisTokens}

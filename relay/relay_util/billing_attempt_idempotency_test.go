@@ -40,8 +40,7 @@ func TestAttemptQuotaRepeatedCloseDoesNotReevaluateUsageOrPrice(t *testing.T) {
 	if err != nil || !first.Confirmed || first.ChargedQuota != 20 {
 		t.Fatalf("first close result=%+v err=%v", first, err)
 	}
-	firstModel := quota.settlementModel
-	firstPrice := cloneQuotaPrice(*quota.settlementPrice)
+	firstMeta := quota.GetLogMeta(nil)
 	firstDiagnostics := make(map[string]bool, len(quota.billingDiagnostics))
 	for key, value := range quota.billingDiagnostics {
 		firstDiagnostics[key] = value
@@ -63,8 +62,11 @@ func TestAttemptQuotaRepeatedCloseDoesNotReevaluateUsageOrPrice(t *testing.T) {
 	if applyCalls.Load() != 1 {
 		t.Fatalf("settlement applied %d times", applyCalls.Load())
 	}
-	if quota.settlementModel != firstModel || quota.settlementPrice == nil || quota.settlementPrice.Input != firstPrice.Input || quota.settlementPrice.Output != firstPrice.Output {
-		t.Fatalf("repeated close changed settlement price metadata: model=%q price=%+v", quota.settlementModel, quota.settlementPrice)
+	secondMeta := quota.GetLogMeta(nil)
+	for _, key := range []string{"billing_model", "input_ratio", "output_ratio"} {
+		if secondMeta[key] != firstMeta[key] {
+			t.Fatalf("重复结算改变 %s，原值 %v，现值 %v", key, firstMeta[key], secondMeta[key])
+		}
 	}
 	if len(quota.billingDiagnostics) != len(firstDiagnostics) {
 		t.Fatalf("repeated close changed diagnostics: before=%v after=%v", firstDiagnostics, quota.billingDiagnostics)
@@ -141,10 +143,10 @@ func TestAttemptQuotaConcurrentCloseEvaluatesAndSettlesOnce(t *testing.T) {
 	if first == nil || !first.Confirmed || (first.ChargedQuota != 1 && first.ChargedQuota != 6) {
 		t.Fatalf("unexpected winning close result: %+v", first)
 	}
-	if first.ChargedQuota == 1 && quota.settlementModel != "request-model" {
+	if first.ChargedQuota == 1 && quota.GetLogMeta(nil)["billing_model"] != "request-model" {
 		t.Fatalf("request-model result retained mismatched metadata: %+v", quota)
 	}
-	if first.ChargedQuota == 6 && quota.settlementModel != "actual-model" {
+	if first.ChargedQuota == 6 && quota.GetLogMeta(nil)["billing_model"] != "actual-model" {
 		t.Fatalf("actual-model result retained mismatched metadata: %+v", quota)
 	}
 }

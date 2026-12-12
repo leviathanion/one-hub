@@ -26,8 +26,8 @@ func TestRuleCalendarPriorityAndMeterOverrides(t *testing.T) {
 			require.NoError(t, err)
 			got := rules.Evaluate(PriceRuleFacts{Speed: "fast", StartedAt: at})
 			require.False(t, got.Missing)
-			assert.Equal(t, tc.input, got.Input)
-			assert.Equal(t, tc.cache, got.Extra["cache_read_input_tokens"])
+			assert.Equal(t, tc.input, got.Input.InexactFloat64())
+			assert.Equal(t, tc.cache, got.For("cache_read_input_tokens", true).InexactFloat64())
 			require.Len(t, got.Matches, 2)
 			assert.Equal(t, tc.id, got.Matches[1].ID)
 		})
@@ -43,7 +43,7 @@ func TestRuleMissingFactsCannotSkipEarlierPrice(t *testing.T) {
 	assert.True(t, rules.Evaluate(PriceRuleFacts{Speed: "fast", SpeedConflict: true}).Conflict)
 	got := rules.Evaluate(PriceRuleFacts{Speed: "standard"})
 	assert.False(t, got.Missing)
-	assert.Equal(t, 1.0, got.Input)
+	assert.Equal(t, 1.0, got.Input.InexactFloat64())
 	rules.Speed[0].Multipliers.All = utils.GetPointer(1.0)
 	got = rules.Evaluate(PriceRuleFacts{})
 	assert.False(t, got.Missing)
@@ -62,7 +62,7 @@ func TestRuleLengthBoundaryAndSpeedAreSeparate(t *testing.T) {
 	}{{200000, "standard", 1}, {200001, "standard", 2}, {200001, "fast", 1}} {
 		got := rules.Evaluate(PriceRuleFacts{Speed: tc.speed, InputTokens: &tc.length})
 		require.False(t, got.Missing)
-		assert.Equal(t, tc.want, got.Input)
+		assert.Equal(t, tc.want, got.Input.InexactFloat64())
 	}
 }
 
@@ -72,8 +72,8 @@ func TestRuleSchemaPreservesZeroAndRejectsUnsafeConfiguration(t *testing.T) {
 	cloned := ClonePriceRateRules(rules)
 	*cloned.Schedule.Rules[0].Multipliers.All = 0.5
 	got := rules.Evaluate(PriceRuleFacts{})
-	assert.Zero(t, got.Input)
-	assert.Equal(t, 1.0, got.Extra["cache_read_input_tokens"])
+	assert.Zero(t, got.Input.InexactFloat64())
+	assert.Equal(t, 1.0, got.For("cache_read_input_tokens", true).InexactFloat64())
 	for _, raw := range []string{
 		`{"flex":{"input":0.5,"output":0.5}}`,
 		`{"version":2,"speed":[{"id":"x","when":{},"multipliers":{"all":null}}]}`,
@@ -93,6 +93,6 @@ func TestRuleCalendarDSTUsesOperationInstant(t *testing.T) {
 	for _, raw := range []string{"2026-11-01T01:30:00-04:00", "2026-11-01T01:30:00-05:00"} {
 		at, err := time.Parse(time.RFC3339, raw)
 		require.NoError(t, err)
-		assert.Equal(t, 0.5, rules.Evaluate(PriceRuleFacts{StartedAt: at}).Input)
+		assert.Equal(t, 0.5, rules.Evaluate(PriceRuleFacts{StartedAt: at}).Input.InexactFloat64())
 	}
 }

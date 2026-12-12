@@ -14,8 +14,7 @@ func PreviewTokenPrice(price model.Price, facts model.PriceRuleFacts, usage *typ
 	}
 	q := &Quota{startTime: facts.StartedAt}
 	usage.ServiceTier, usage.Speed = facts.ServiceTier, facts.Speed
-	policy := quotaPricePolicy{price: cloneQuotaPrice(price), modelName: price.Model, serviceTier: facts.ServiceTier, inputMultiplier: 1, outputMultiplier: 1, groupRatio: groupRatio}
-	policy = q.applyRateRules(policy, usage)
+	policy := &quotaPricePolicy{price: price, modelName: price.Model, serviceTier: facts.ServiceTier, groupRatio: groupRatio}
 	decision := q.evaluateProviderUsageWithPolicy(usage, policy)
 	return decision, q.GetLogMeta(usage), nil
 }
