@@ -227,6 +227,48 @@ func TestBackgroundStreamSettlesBeforeEOFAndDeliversTrailingEvents(t *testing.T)
 	require.Equal(t, terminal+tail, rec.Body.String())
 }
 
+func TestBackgroundTerminalInheritsConfirmedStreamID(t *testing.T) {
+	const created = "data: " + `{"type":"response.created","response":{"id":"resp_inherited","status":"queued"}}` + "\n\n"
+	for _, tc := range []struct {
+		name, fields string
+		accept       bool
+	}{
+		{"omitted", `"response":{`, true},
+		{"matching", `"response_id":"resp_inherited","response":{`, true},
+		{"foreign", `"response_id":"resp_other","response":{`, false},
+		{"malformed", `"response":{"id":3,`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire := created + "data: " + `{"type":"response.completed",` + tc.fields + `"status":"completed","tool_usage":{"web_search":{"num_requests":2}}}}` + "\n\n"
+			r, rec := backgroundFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, wire)
+			}, `{"model":"gpt-5","background":true,"stream":true,"store":false,"input":"hello"}`)
+			if apiErr, _ := RelayHandler(r); apiErr != nil || rec.Body.String() != wire {
+				t.Fatalf("delivery changed: %v %s", apiErr, rec.Body.String())
+			}
+			waitBackgroundObserver(t, r.c)
+			owner, err := model.GetResponseOwner(context.Background(), "resp_inherited", 1)
+			if err != nil || owner.TaskOwnerID == nil {
+				t.Fatal(err)
+			}
+			task, err := model.GetBackgroundResponseTask(context.Background(), *owner.TaskOwnerID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tc.accept {
+				if task.ProviderState != model.TaskProviderStateAccepted || task.ChargedQuota != nil {
+					t.Fatalf("无效身份不能提前结算 %+v", task)
+				}
+				return
+			}
+			if task.ProviderState != model.TaskProviderStateClosed || task.ChargedQuota == nil || *task.ChargedQuota != 10000 {
+				t.Fatalf("terminal evidence lost: task=%+v", task)
+			}
+		})
+	}
+}
+
 func TestStoredResponsesCancelAndDeletedOwnerRemainTransparent(t *testing.T) {
 	payload := `{"future":{"reason":"client"}}`
 	owner, _, calls := setupStoredResponsesHandlerTest(t, func(w http.ResponseWriter, r *http.Request) {
@@ -270,7 +312,7 @@ func TestBackgroundEvidenceRoundTripRetainsTrustAndNoOutput(t *testing.T) {
 	}
 	response.Usage.MarkProviderReported()
 	usage := response.Usage.ToOpenAIUsage()
-	data := backgroundResponseData{Model: "gpt-5", Group: "default", Evidence: captureBackgroundUsage(response.ID, usage)}
+	data := backgroundResponseData{Model: "gpt-5", Group: "default", Evidence: captureUsageEvidence(response.ID, usage)}
 	raw, err := encodeBackgroundTaskData(data)
 	if err != nil {
 		t.Fatal(err)
@@ -323,9 +365,11 @@ func TestBackgroundEmptyLateObservationPreservesDurableEvidence(t *testing.T) {
 	response := &types.OpenAIResponsesResponses{}
 	_ = response.DecodeCapturedProviderJSON([]byte(`{"id":"resp_evidence","status":"in_progress","usage":{"input_tokens":3,"output_tokens":4,"total_tokens":7}}`))
 	observeBackgroundTask(context.Background(), task, response, nil)
-	// Same stream holds an older in-memory snapshot; a current-version refresh
-	// must not authorize erasing provider counters already saved by the poller.
-	observeBackgroundTask(context.Background(), task, &types.OpenAIResponsesResponses{ID: "resp_evidence", Status: "queued"}, &types.Usage{})
+	// 队列只携带新证据。消费时读取最新 Task，保留轮询已经写入的用量。
+	sink := newBackgroundObservationSink(context.Background(), task.OwnerID)
+	sink.Submit(&types.OpenAIResponsesResponses{ID: "resp_evidence", Status: "queued"}, &types.Usage{})
+	sink.Close()
+	<-sink.done
 	stored, err := model.GetBackgroundResponseTask(context.Background(), task.OwnerID)
 	if err != nil {
 		t.Fatal(err)

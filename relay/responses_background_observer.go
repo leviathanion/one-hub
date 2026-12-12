@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 
 	"one-api/model"
-	"one-api/providers/openai"
 	"one-api/types"
 )
 
@@ -43,7 +42,7 @@ func newBackgroundObservationSink(parent context.Context, ownerID string) *backg
 			}
 			ctx, cancel := boundedResponsesLifecycleContext(parent)
 			task, err := model.GetBackgroundResponseTask(ctx, ownerID)
-			if err == nil && task.ProviderState == model.TaskProviderStateAccepted && model.TaskProviderID(task) == observation.ID {
+			if err == nil {
 				observeBackgroundTask(ctx, task, &types.OpenAIResponsesResponses{ID: observation.ID, Status: observation.Status}, observation.Evidence.restore())
 			}
 			cancel()
@@ -60,11 +59,7 @@ func (sink *backgroundObservationSink) Submit(response *types.OpenAIResponsesRes
 	if sink == nil || response == nil || response.ID == "" {
 		return
 	}
-	if usage == nil {
-		usage = &types.Usage{}
-		openai.ObserveStoredResponsesUsage(response, usage)
-	}
-	raw, err := json.Marshal(backgroundObservation{ID: response.ID, Status: response.Status, Evidence: captureBackgroundUsage(response.ID, usage)})
+	raw, err := json.Marshal(backgroundObservation{ID: response.ID, Status: response.Status, Evidence: captureUsageEvidence(response.ID, usage)})
 	if err != nil || len(raw) > backgroundEvidenceLimit {
 		return
 	}

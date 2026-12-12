@@ -47,14 +47,14 @@ func taskProjectionFixture(t *testing.T, family string) (*model.Task, func(*mode
 			t.Fatal(err)
 		}
 		data := backgroundTaskData(task)
-		data.Evidence = captureBackgroundUsage("resp_projection", usage)
+		data.Evidence = captureUsageEvidence("resp_projection", usage)
 		finalize = func(candidate *model.Task) error {
 			candidate.Status = model.TaskStatusSuccess
 			ownUsage := &types.Usage{}
 			_ = json.Unmarshal(raw, ownUsage)
 			ownUsage.MarkProviderReported()
 			ownData := data
-			ownData.Evidence = captureBackgroundUsage("resp_projection", ownUsage)
+			ownData.Evidence = captureUsageEvidence("resp_projection", ownUsage)
 			return finalizeBackgroundTask(context.Background(), candidate, ownData)
 		}
 	} else {

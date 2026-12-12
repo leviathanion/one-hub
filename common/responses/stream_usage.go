@@ -220,6 +220,14 @@ func (t *StreamUsageTracker) Observe(usage *types.Usage, event StreamUsageEvent)
 	return imageErr
 }
 
+// ObserveStoredResponsesUsage 仅用于已关联到持久化任务的上游响应。
+func ObserveStoredResponsesUsage(response *types.OpenAIResponsesResponses, usage *types.Usage) {
+	if response != nil {
+		response.Usage.MarkProviderReported()
+	}
+	ApplyResponsesUsage(usage, response)
+}
+
 func ApplyResponsesUsage(usage *types.Usage, response *types.OpenAIResponsesResponses) {
 	ApplyResponsesUsageWithImageTracker(usage, response, nil)
 }

@@ -862,19 +862,6 @@ func getResponsesExtraBilling(response *types.OpenAIResponsesResponses, usage *t
 	types.ApplyResponsesExtraBilling(response, usage)
 }
 
-// ObserveStoredResponsesUsage applies the same provider-originated evidence
-// contract to a retrieved/cancelled background response as to its create reply.
-// Callers must first correlate response.ID to their durable work owner.
-func ObserveStoredResponsesUsage(response *types.OpenAIResponsesResponses, usage *types.Usage) {
-	if response == nil || usage == nil {
-		return
-	}
-	if response.Usage != nil {
-		response.Usage.MarkProviderReported()
-	}
-	commonresponses.ApplyResponsesUsage(usage, response)
-}
-
 // Patch only changed top-level values. Unknown subtrees and an unchanged body
 // keep their original JSON representation, including number spellings.
 func responsesWireBody(request *commonresponses.Request, effective map[string]interface{}) ([]byte, error) {

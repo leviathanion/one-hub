@@ -19,7 +19,7 @@ func TestStoredResponsesUsageCountsToolsOnce(t *testing.T) {
 			baseline, observed := &types.Usage{}, &types.Usage{}
 			commonresponses.ApplyResponsesUsage(baseline, &response)
 			for i := 0; i < 3; i++ {
-				ObserveStoredResponsesUsage(&response, observed)
+				commonresponses.ObserveStoredResponsesUsage(&response, observed)
 				for _, key := range []string{
 					types.BuildExtraBillingKey(types.APIToolTypeWebSearch, "high"),
 					types.BuildExtraBillingKey(types.APIToolTypeImageGeneration, "gpt-image-2|high|1024x1024|0"),
