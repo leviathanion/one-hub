@@ -1016,8 +1016,13 @@ func (r *OpenAIResponsesResponses) DecodeCapturedProviderJSON(raw []byte) error 
 // DecodeOptionalRawField stages one observation field. Unknown or malformed
 // observations do not block raw delivery and never publish a partial value.
 func DecodeOptionalRawField(fields map[string]json.RawMessage, name string, destination any) bool {
-	raw, ok := fields[name]
-	if !ok || len(bytes.TrimSpace(raw)) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+	return DecodeOptionalRawValue(fields[name], destination)
+}
+
+// DecodeOptionalRawValue 只在完整解码成功后写入目标，缺失和 null 不改变已有值。
+func DecodeOptionalRawValue(raw json.RawMessage, destination any) bool {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
 		return true
 	}
 	target := reflect.ValueOf(destination)
@@ -1599,7 +1604,8 @@ func ResponsesWebSearchBilling(response *OpenAIResponsesResponses) (serviceType,
 			continue
 		}
 		toolBillingType := strings.TrimSpace(tool.SearchContextSize)
-		if toolBillingType == "" {
+		// 上下文大小仅供展示，过长时沿用缺省值，避免为它中断流或保留大字段。
+		if toolBillingType == "" || len(toolBillingType) > 256 {
 			toolBillingType = "medium"
 		}
 		if toolType == APIToolTypeWebSearch {
@@ -1616,7 +1622,7 @@ func ResponsesWebSearchBilling(response *OpenAIResponsesResponses) (serviceType,
 		}
 		serviceType = APIToolTypeWebSearchPreview
 	}
-	return serviceType, billingType
+	return serviceType, strings.Clone(billingType)
 }
 
 func ApplyResponsesImageGenerationBillingWithPartialCounts(response *OpenAIResponsesResponses, usage *Usage, imagePartialCount func(output *ResponsesOutput, outputIndex int) int) {

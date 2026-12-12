@@ -42,7 +42,7 @@ var errImageGenerationStreamLimit = errors.New("responses image generation strea
 var errImageGenerationStreamIdentityConflict = errors.New("responses image generation stream identity conflict")
 
 func ResponsesStreamTrackingFailureCode(err error) string {
-	if errors.Is(err, errImageGenerationStreamIdentityConflict) || errors.Is(err, errToolBillingStreamIdentityConflict) {
+	if errors.Is(err, errImageGenerationStreamIdentityConflict) {
 		return "provider_protocol_error"
 	}
 	return "provider_usage_state_limit"
@@ -53,7 +53,7 @@ func ObserveBillingFailure(usage *types.Usage, service string, err error) error 
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, errImageGenerationStreamIdentityConflict) || errors.Is(err, errToolBillingStreamIdentityConflict) {
+	if errors.Is(err, errImageGenerationStreamIdentityConflict) {
 		usage.MarkExtraBillingConflict(service)
 		return nil
 	}
@@ -368,7 +368,7 @@ func (t *ImageGenerationStreamTracker) applyRememberedCompletedOutputs(response 
 		if t.hasOutputAlias(terminalItems, &output, &outputIndex) {
 			continue
 		}
-		usage.IncExtraBilling(types.APIToolTypeImageGeneration, t.OutputBillingType(&output, &outputIndex))
+		usage.IncProviderExtraBilling(types.APIToolTypeImageGeneration, t.OutputBillingType(&output, &outputIndex))
 		t.markOutputAliases(terminalItems, &output, &outputIndex)
 	}
 	for _, fact := range t.completedByItemID {
@@ -376,7 +376,7 @@ func (t *ImageGenerationStreamTracker) applyRememberedCompletedOutputs(response 
 		if t.hasOutputAlias(terminalItems, &output, nil) {
 			continue
 		}
-		usage.IncExtraBilling(types.APIToolTypeImageGeneration, t.OutputBillingType(&output, nil))
+		usage.IncProviderExtraBilling(types.APIToolTypeImageGeneration, t.OutputBillingType(&output, nil))
 		t.markOutputAliases(terminalItems, &output, nil)
 	}
 }

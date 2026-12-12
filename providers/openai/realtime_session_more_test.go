@@ -2203,20 +2203,17 @@ func TestOpenAIResponsesWSUnknownSteeringControlPreservesWire(t *testing.T) {
 	}
 }
 
-func TestOpenAIResponsesWSToolIdentityConflictPreservesWireAndIndependentTokens(t *testing.T) {
+func TestOpenAIResponsesWSSearchDoneAndTerminalPreserveWireAndCountOnce(t *testing.T) {
 	adapter := &openAIResponsesWSAdapter{}
-	adapter.HandleProviderFrame(context.Background(), responsesws.NewTextFrame([]byte(`{"type":"response.created","response":{"id":"resp_conflict","tools":[{"type":"web_search"}]}}`)))
-	payload := []byte(`{"type":"response.output_item.done","response_id":"resp_conflict","item_id":"search_a","item":{"id":"search_b","type":"web_search_call","status":"completed","action":{"type":"search"}},"future":9007199254740993}`)
-	result := adapter.HandleProviderFrame(context.Background(), responsesws.NewTextFrame(payload))
-	if result.Err != nil || result.CloseTransport || result.EmitFrame == nil || string(result.EmitFrame.Payload()) != string(payload) || result.Usage == nil {
-		t.Fatalf("component conflict blocked raw delivery or lost diagnostic: %+v", result)
+	adapter.HandleProviderFrame(context.Background(), responsesws.NewTextFrame([]byte(`{"type":"response.created","response":{"id":"resp_search","tools":[{"type":"web_search"}]}}`)))
+	const item = `{"id":"s1","type":"web_search_call","status":"completed","action":{"type":"search"}}`
+	payload := `{"type":"response.output_item.done","response_id":"resp_search","item":` + item + `,"future":9007199254740993}`
+	result := adapter.HandleProviderFrame(context.Background(), responsesws.NewTextFrame([]byte(payload)))
+	if result.Err != nil || result.CloseTransport || result.EmitFrame == nil || string(result.EmitFrame.Payload()) != payload || result.Usage == nil || result.Usage.ExtraBilling[types.APIToolTypeWebSearch].CallCount != 1 {
+		t.Fatalf("搜索原帧或计数丢失 %+v", result)
 	}
-	usage := result.Usage.ToChatUsage()
-	if !usage.HasExtraBillingConflict(types.APIToolTypeWebSearch) || usage.AttributionConflict || len(usage.ExtraBilling) != 0 {
-		t.Fatalf("tool conflict contaminated independent attribution: %+v", usage)
-	}
-	terminal := adapter.HandleProviderFrame(context.Background(), responsesws.NewTextFrame([]byte(`{"type":"response.completed","response":{"id":"resp_conflict","usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}`)))
-	if terminal.Err != nil || terminal.Usage == nil || !terminal.Usage.ProviderTokenEvidence || terminal.Usage.TotalTokens != 5 || terminal.Usage.AttributionConflict {
-		t.Fatalf("tool conflict prevented independent token evidence: %+v", terminal)
+	terminal := adapter.HandleProviderFrame(context.Background(), responsesws.NewTextFrame([]byte(`{"type":"response.completed","response":{"id":"resp_search","output":[`+item+`],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}`)))
+	if terminal.Err != nil || terminal.Usage == nil || !terminal.Usage.ProviderTokenEvidence || terminal.Usage.TotalTokens != 5 || len(terminal.Usage.ExtraBilling) != 0 {
+		t.Fatalf("终态丢失 token 用量或重复计费 %+v", terminal)
 	}
 }

@@ -11,214 +11,104 @@ import (
 
 func applyResponsesStreamOutputItemBillingForTest(t *testing.T, usage *types.Usage, eventType string, item *types.ResponsesOutput, searchServiceType, searchType string) {
 	t.Helper()
-	if err := ApplyResponsesStreamOutputItemBillingWithToolTracker(usage, eventType, item, "", nil, searchServiceType, searchType, nil); err != nil {
+	tracker := StreamUsageTracker{search: SearchUsageTracker{service: searchServiceType, contextSize: searchType}}
+	if err := tracker.Observe(usage, StreamUsageEvent{Type: eventType, Item: item}); err != nil {
 		t.Fatalf("apply stream output billing: %v", err)
 	}
 }
 
-func TestToolBillingStreamTrackerBoundsUniqueHashedIdentities(t *testing.T) {
-	usage := &types.Usage{}
-	tracker := &ToolBillingStreamTracker{maxEntries: 1}
-	first := &types.ResponsesOutput{Type: types.InputTypeWebSearchCall, ID: strings.Repeat("a", 1<<20), Status: "completed", Action: map[string]any{"type": "search"}}
-	if err := ApplyResponsesStreamOutputItemBillingWithToolTracker(usage, "response.output_item.done", first, first.ID, nil, "", "medium", tracker); err != nil {
-		t.Fatalf("first unique tool identity failed: %v", err)
-	}
-	if err := ApplyResponsesStreamOutputItemBillingWithToolTracker(usage, "response.output_item.done", first, first.ID, nil, "", "medium", tracker); err != nil {
-		t.Fatalf("duplicate tool identity consumed capacity: %v", err)
-	}
-	second := &types.ResponsesOutput{Type: types.InputTypeWebSearchCall, ID: "second", Status: "completed", Action: map[string]any{"type": "search"}}
-	if err := ApplyResponsesStreamOutputItemBillingWithToolTracker(usage, "response.output_item.done", second, second.ID, nil, "", "medium", tracker); !errors.Is(err, errToolBillingStreamLimit) {
-		t.Fatalf("second unique tool identity error=%v, want %v", err, errToolBillingStreamLimit)
-	}
-	if len(tracker.entries) != 1 {
-		t.Fatalf("overflow changed retained identity count: %d", len(tracker.entries))
-	}
-	key := types.BuildExtraBillingKey(types.APIToolTypeWebSearchPreview, "medium")
-	if usage.ExtraBilling[key].CallCount != 1 {
-		t.Fatalf("overflow or duplicate changed billing count: %+v", usage.ExtraBilling)
-	}
+func completedSearch(id string) types.ResponsesOutput {
+	return types.ResponsesOutput{Type: types.InputTypeWebSearchCall, ID: id, Status: "completed", Action: map[string]any{"type": "search"}}
 }
 
-func TestToolBillingStreamTrackerBoundsAnonymousEventsAndDimensions(t *testing.T) {
+func TestSearchUsageTrackerBoundsCompletedSearches(t *testing.T) {
 	usage := &types.Usage{}
-	tracker := &ToolBillingStreamTracker{maxEntries: 1}
-	anonymous := &types.ResponsesOutput{Type: types.InputTypeWebSearchCall, Status: "completed", Action: map[string]any{"type": "search"}}
-	if err := ApplyResponsesStreamOutputItemBillingWithToolTracker(usage, "response.output_item.done", anonymous, "", nil, "", "medium", tracker); err != nil {
-		t.Fatalf("first anonymous event failed: %v", err)
+	tracker := &SearchUsageTracker{}
+	done := func(id string) error {
+		item := completedSearch(id)
+		return tracker.ObserveDone(usage, &item, id, nil)
 	}
-	if err := ApplyResponsesStreamOutputItemBillingWithToolTracker(usage, "response.output_item.done", anonymous, "", nil, "", "medium", tracker); !errors.Is(err, errToolBillingStreamLimit) {
-		t.Fatalf("unbounded anonymous event error=%v, want %v", err, errToolBillingStreamLimit)
+	longID := strings.Repeat("a", 1<<20)
+	if err := done(longID); err != nil {
+		t.Fatal(err)
 	}
-	if tracker.entryCount() != 1 {
-		t.Fatalf("anonymous overflow changed entry count: %d", tracker.entryCount())
-	}
-
-	dimensionTracker := &ToolBillingStreamTracker{maxEntries: 1}
-	withID := &types.ResponsesOutput{Type: types.InputTypeWebSearchCall, ID: "ws_1", Status: "completed", Action: map[string]any{"type": "search"}}
-	if err := ApplyResponsesStreamOutputItemBillingWithToolTracker(&types.Usage{}, "response.output_item.done", withID, withID.ID, nil, "", strings.Repeat("x", maxToolBillingDimensionBytes+1), dimensionTracker); !errors.Is(err, errToolBillingStreamLimit) {
-		t.Fatalf("oversized billing dimension error=%v, want %v", err, errToolBillingStreamLimit)
-	}
-	if dimensionTracker.entryCount() != 0 {
-		t.Fatalf("oversized dimension changed tracker before rejection: %d", dimensionTracker.entryCount())
-	}
-}
-
-func TestToolBillingStreamTrackerDefaultBoundary(t *testing.T) {
-	usage := &types.Usage{}
-	tracker := &ToolBillingStreamTracker{}
-	for index := 0; index < maxToolBillingStreamEntries; index++ {
-		itemID := "ws_" + strconv.Itoa(index)
-		item := &types.ResponsesOutput{Type: types.InputTypeWebSearchCall, ID: itemID, Status: "completed", Action: map[string]any{"type": "search"}}
-		if err := ApplyResponsesStreamOutputItemBillingWithToolTracker(usage, "response.output_item.done", item, itemID, nil, "", "medium", tracker); err != nil {
-			t.Fatalf("entry %d within default limit failed: %v", index, err)
+	for index := 1; index < maxToolBillingStreamEntries; index++ {
+		if err := done("ws_" + strconv.Itoa(index)); err != nil {
+			t.Fatal(err)
 		}
 	}
-	first := &types.ResponsesOutput{Type: types.InputTypeWebSearchCall, ID: "ws_0", Status: "completed", Action: map[string]any{"type": "search"}}
-	if err := ApplyResponsesStreamOutputItemBillingWithToolTracker(usage, "response.output_item.done", first, first.ID, nil, "", "medium", tracker); err != nil {
-		t.Fatalf("duplicate at capacity failed: %v", err)
+	if err := done(longID); err != nil {
+		t.Fatalf("重复的 ID 不应消耗容量，得到 %v", err)
 	}
-	overflow := &types.ResponsesOutput{Type: types.InputTypeWebSearchCall, ID: "overflow", Status: "completed", Action: map[string]any{"type": "search"}}
-	if err := ApplyResponsesStreamOutputItemBillingWithToolTracker(usage, "response.output_item.done", overflow, overflow.ID, nil, "", "medium", tracker); !errors.Is(err, errToolBillingStreamLimit) {
-		t.Fatalf("default limit overflow error=%v, want %v", err, errToolBillingStreamLimit)
+	for _, id := range []string{"overflow", ""} {
+		if err := done(id); !errors.Is(err, errToolBillingStreamLimit) {
+			t.Fatalf("容量已满，搜索 %q 未被拒绝，得到 %v", id, err)
+		}
+	}
+	if len(tracker.doneIDs) != maxToolBillingStreamEntries || usage.ExtraBilling[types.APIToolTypeWebSearchPreview].CallCount != maxToolBillingStreamEntries {
+		t.Fatalf("超限或重复项改变了搜索次数，已记录 %d 个 ID，用量 %+v", len(tracker.doneIDs), usage.ExtraBilling)
 	}
 }
 
-func TestToolBillingStreamTrackerAppliesTerminalFrameAtomically(t *testing.T) {
+func TestSearchUsageTrackerAppliesTerminalFrameAtomically(t *testing.T) {
 	usage := &types.Usage{}
-	tracker := &ToolBillingStreamTracker{maxEntries: 2}
-	prefix := &types.ResponsesOutput{Type: types.InputTypeWebSearchCall, ID: "ws_prefix", Status: "completed", Action: map[string]any{"type": "search"}}
-	if err := ApplyResponsesStreamOutputItemBillingWithToolTracker(usage, "response.output_item.done", prefix, prefix.ID, nil, "", "medium", tracker); err != nil {
-		t.Fatalf("accept prefix billing: %v", err)
+	tracker := &SearchUsageTracker{}
+	terminal := &types.OpenAIResponsesResponses{Output: make([]types.ResponsesOutput, maxToolBillingStreamEntries+1)}
+	for index := range terminal.Output {
+		terminal.Output[index] = completedSearch("ws_" + strconv.Itoa(index))
+	}
+	observe := func() error {
+		return tracker.ObserveTerminal(usage, terminal)
+	}
+	if err := observe(); !errors.Is(err, errToolBillingStreamLimit) || len(usage.ProviderExtraBilling) != 0 || len(usage.ExtraBilling) != 0 {
+		t.Fatalf("超限终态不应写入任何搜索用量，得到 %+v，错误 %v", usage, err)
 	}
 
-	overflow := &types.OpenAIResponsesResponses{Output: []types.ResponsesOutput{
-		*prefix,
-		{Type: types.InputTypeWebSearchCall, ID: "ws_new_1", Status: "completed", Action: map[string]any{"type": "search"}},
-		{Type: types.InputTypeWebSearchCall, ID: "ws_new_2", Status: "completed", Action: map[string]any{"type": "search"}},
-	}}
-	if err := ApplyResponsesTerminalOutputItemBillingWithToolTracker(usage, overflow, "", "medium", tracker); !errors.Is(err, errToolBillingStreamLimit) {
-		t.Fatalf("terminal overflow error=%v, want %v", err, errToolBillingStreamLimit)
+	first := &terminal.Output[0]
+	if err := tracker.ObserveDone(usage, first, first.ID, nil); err != nil {
+		t.Fatal(err)
 	}
-	key := types.BuildExtraBillingKey(types.APIToolTypeWebSearchPreview, "medium")
-	if tracker.entryCount() != 1 || usage.ExtraBilling[key].CallCount != 1 {
-		t.Fatalf("failed terminal partially committed: entries=%d usage=%+v", tracker.entryCount(), usage.ExtraBilling)
+	key := types.APIToolTypeWebSearchPreview
+	if err := observe(); !errors.Is(err, errToolBillingStreamLimit) || usage.ExtraBilling[key].CallCount != 1 {
+		t.Fatalf("超限终态应保留此前的完成项，得到 %+v，错误 %v", usage.ExtraBilling, err)
 	}
-
-	accepted := &types.OpenAIResponsesResponses{Output: overflow.Output[:2]}
-	if err := ApplyResponsesTerminalOutputItemBillingWithToolTracker(usage, accepted, "", "medium", tracker); err != nil {
-		t.Fatalf("terminal within remaining capacity failed: %v", err)
-	}
-	if tracker.entryCount() != 2 || usage.ExtraBilling[key].CallCount != 2 {
-		t.Fatalf("accepted terminal did not commit exactly once: entries=%d usage=%+v", tracker.entryCount(), usage.ExtraBilling)
+	terminal.Output = terminal.Output[:maxToolBillingStreamEntries]
+	for range 2 {
+		if err := observe(); err != nil || usage.ExtraBilling[key].CallCount != maxToolBillingStreamEntries {
+			t.Fatalf("重复终态应只补齐一次搜索用量，得到 %+v，错误 %v", usage.ExtraBilling, err)
+		}
 	}
 }
 
-func TestToolBillingStreamTrackerMergesIncrementallyCompletedAliases(t *testing.T) {
+func TestSearchUsageTrackerDeduplicatesTerminalSearches(t *testing.T) {
+	first := completedSearch("ws_1")
+	first.CallID = "call_1"
+	terminal := &types.OpenAIResponsesResponses{Output: []types.ResponsesOutput{first}}
 	for _, test := range []struct {
-		name         string
-		prefixItem   types.ResponsesOutput
-		prefixID     string
-		prefixIndex  *int
-		terminalItem types.ResponsesOutput
-		terminalAt   int
+		name, id, callID string
+		index            *int
 	}{
-		{
-			name: "index then ID", prefixItem: types.ResponsesOutput{Type: types.InputTypeWebSearchCall, Status: "completed", Action: map[string]any{"type": "search"}}, prefixIndex: intPointer(4),
-			terminalItem: types.ResponsesOutput{ID: "ws_1", Type: types.InputTypeWebSearchCall, Status: "completed", Action: map[string]any{"type": "search"}}, terminalAt: 4,
-		},
-		{
-			name: "ID then index", prefixItem: types.ResponsesOutput{ID: "ws_1", Type: types.InputTypeWebSearchCall, Status: "completed", Action: map[string]any{"type": "search"}}, prefixID: "ws_1",
-			terminalItem: types.ResponsesOutput{ID: "ws_1", Type: types.InputTypeWebSearchCall, Status: "completed", Action: map[string]any{"type": "search"}}, terminalAt: 0,
-		},
-		{
-			name: "call ID then item ID", prefixItem: types.ResponsesOutput{CallID: "call_1", Type: types.InputTypeWebSearchCall, Status: "completed", Action: map[string]any{"type": "search"}},
-			terminalItem: types.ResponsesOutput{ID: "ws_1", CallID: "call_1", Type: types.InputTypeWebSearchCall, Status: "completed", Action: map[string]any{"type": "search"}}, terminalAt: 0,
-		},
+		{name: "输出位置", index: new(int)},
+		{name: "输出 ID", id: first.ID},
+		{name: "调用 ID", callID: first.CallID},
+		{name: "匿名完成项"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			usage := &types.Usage{}
-			tracker := &ToolBillingStreamTracker{}
-			if err := ApplyResponsesStreamOutputItemBillingWithToolTracker(usage, "response.output_item.done", &test.prefixItem, test.prefixID, test.prefixIndex, "", "medium", tracker); err != nil {
-				t.Fatalf("accept prefix alias: %v", err)
+			tracker := &SearchUsageTracker{}
+			item := completedSearch(test.id)
+			item.CallID = test.callID
+			if err := tracker.ObserveDone(usage, &item, test.id, test.index); err != nil {
+				t.Fatal(err)
 			}
-			outputs := make([]types.ResponsesOutput, test.terminalAt+1)
-			outputs[test.terminalAt] = test.terminalItem
-			if err := ApplyResponsesTerminalOutputItemBillingWithToolTracker(usage, &types.OpenAIResponsesResponses{Output: outputs}, "", "medium", tracker); err != nil {
-				t.Fatalf("complete terminal aliases: %v", err)
+			if err := tracker.ObserveTerminal(usage, terminal); err != nil {
+				t.Fatal(err)
 			}
-			key := types.BuildExtraBillingKey(types.APIToolTypeWebSearchPreview, "medium")
-			if usage.ExtraBilling[key].CallCount != 1 || tracker.entryCount() != 1 {
-				t.Fatalf("completed aliases double counted: entries=%d usage=%+v", tracker.entryCount(), usage.ExtraBilling)
-			}
-		})
-	}
-}
-
-func TestToolBillingStreamTrackerRejectsIdentityConflictsBeforeMutation(t *testing.T) {
-	newItem := func(id string) *types.ResponsesOutput {
-		return &types.ResponsesOutput{ID: id, Type: types.InputTypeWebSearchCall, Status: "completed", Action: map[string]any{"type": "search"}}
-	}
-	for _, test := range []struct {
-		name  string
-		seed  func(*types.Usage, *ToolBillingStreamTracker) error
-		item  *types.ResponsesOutput
-		id    string
-		index int
-	}{
-		{name: "top-level and item IDs disagree", item: newItem("ws_item"), id: "ws_top", index: 0},
-		{name: "one ID maps to two indexes", seed: func(usage *types.Usage, tracker *ToolBillingStreamTracker) error {
-			index := 0
-			return ApplyResponsesStreamOutputItemBillingWithToolTracker(usage, "response.output_item.done", newItem("ws_1"), "ws_1", &index, "", "medium", tracker)
-		}, item: newItem("ws_1"), id: "ws_1", index: 1},
-		{name: "one index maps to two IDs", seed: func(usage *types.Usage, tracker *ToolBillingStreamTracker) error {
-			index := 0
-			return ApplyResponsesStreamOutputItemBillingWithToolTracker(usage, "response.output_item.done", newItem("ws_1"), "ws_1", &index, "", "medium", tracker)
-		}, item: newItem("ws_2"), id: "ws_2", index: 0},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			usage := &types.Usage{}
-			tracker := &ToolBillingStreamTracker{}
-			if test.seed != nil {
-				if err := test.seed(usage, tracker); err != nil {
-					t.Fatalf("seed identity: %v", err)
-				}
-			}
-			beforeEntries := tracker.entryCount()
-			key := types.BuildExtraBillingKey(types.APIToolTypeWebSearchPreview, "medium")
-			beforeBilling := usage.ExtraBilling[key].CallCount
-			if err := ApplyResponsesStreamOutputItemBillingWithToolTracker(usage, "response.output_item.done", test.item, test.id, &test.index, "", "medium", tracker); !errors.Is(err, errToolBillingStreamIdentityConflict) {
-				t.Fatalf("identity conflict error=%v, want %v", err, errToolBillingStreamIdentityConflict)
-			}
-			if tracker.entryCount() != beforeEntries || usage.ExtraBilling[key].CallCount != beforeBilling {
-				t.Fatalf("identity conflict changed state: entries=%d usage=%+v", tracker.entryCount(), usage.ExtraBilling)
+			if usage.ExtraBilling[types.APIToolTypeWebSearchPreview].CallCount != 1 {
+				t.Fatalf("终态重复计数，用量 %+v", usage.ExtraBilling)
 			}
 		})
 	}
-}
-
-func TestToolBillingStreamTrackerRejectsTerminalAliasConflictAtomically(t *testing.T) {
-	usage := &types.Usage{}
-	tracker := &ToolBillingStreamTracker{}
-	index := 0
-	item := &types.ResponsesOutput{ID: "ws_1", Type: types.InputTypeWebSearchCall, Status: "completed", Action: map[string]any{"type": "search"}}
-	if err := ApplyResponsesStreamOutputItemBillingWithToolTracker(usage, "response.output_item.done", item, item.ID, &index, "", "medium", tracker); err != nil {
-		t.Fatalf("seed identity: %v", err)
-	}
-	terminal := &types.OpenAIResponsesResponses{Output: []types.ResponsesOutput{
-		*item,
-		{ID: "ws_1", Type: types.InputTypeWebSearchCall, Status: "completed", Action: map[string]any{"type": "search"}},
-	}}
-	if err := ApplyResponsesTerminalOutputItemBillingWithToolTracker(usage, terminal, "", "medium", tracker); !errors.Is(err, errToolBillingStreamIdentityConflict) {
-		t.Fatalf("terminal alias conflict error=%v, want %v", err, errToolBillingStreamIdentityConflict)
-	}
-	key := types.BuildExtraBillingKey(types.APIToolTypeWebSearchPreview, "medium")
-	if tracker.entryCount() != 1 || usage.ExtraBilling[key].CallCount != 1 {
-		t.Fatalf("terminal alias conflict partially committed: entries=%d usage=%+v", tracker.entryCount(), usage.ExtraBilling)
-	}
-}
-
-func intPointer(value int) *int {
-	return &value
 }
 
 func TestParseStreamUsageEventTracksResponsesEventsOnly(t *testing.T) {
@@ -233,6 +123,68 @@ func TestParseStreamUsageEventTracksResponsesEventsOnly(t *testing.T) {
 
 	if event, ok = ParseStreamUsageEvent([]byte(`{"type":"response.done","response":{"id":"resp_done","status":"completed","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}}`)); ok {
 		t.Fatalf("expected Realtime response.done not to be tracked as a Responses event, got %+v", event)
+	}
+}
+
+func TestStoredStreamUsageRequiresMatchingResponseIDs(t *testing.T) {
+	for _, payload := range []string{
+		`{"type":"response.output_item.done","response_id":"other"}`,
+		`{"type":"response.output_item.done","response_id":"other","RESPONSE_ID":"owned"}`,
+		`{"type":"response.output_item.done","response_id":{},"response":{"id":"owned"}}`,
+		`{"type":"response.output_item.done","response_id":"owned","response":{"id":"other"}}`,
+		`{"type":"response.output_item.done","response_id":"owned","response":[]}`,
+		`{"type":"response.completed","response_id":"other","response":{"id":"owned"}}`,
+		`{"type":"response.completed","response_id":"owned","response":{"status":"completed"}}`,
+		`{"type":"response.completed","RESPONSE":{"id":"owned"}}`,
+		`{"type":"response.in_progress","response":{"id":"other"}}`,
+	} {
+		if _, ok := ParseStoredStreamUsageEvent([]byte(payload), "owned"); ok {
+			t.Fatalf("接受了归属不明的事件 %s", payload)
+		}
+	}
+}
+
+func TestStoredStreamUsageTracksLifecycleSnapshots(t *testing.T) {
+	for _, kind := range []string{"response.created", "response.queued", "response.in_progress", "response.completed", "response.failed", "response.incomplete"} {
+		payload := []byte(`{"future":1e999,"response":{"id":"owned","usage":{"total_tokens":5}},"item_id":{},"ty\u0070e":" ` + kind + ` "}`)
+		event, ok := ParseStoredStreamUsageEvent(payload, "owned")
+		if !ok || event.Type != kind || event.Response == nil || event.Response.ID != "owned" || event.Response.Usage == nil || event.Response.Usage.TotalTokens != 5 {
+			t.Fatalf("%s 快照缺少用量证据 %+v", kind, event)
+		}
+		if _, ok := ParseStoredStreamUsageEvent(payload, ""); ok {
+			t.Fatalf("未指定任务时接受了 %s", kind)
+		}
+		if event, ok := ParseStreamUsageEvent(payload); !ok || event.Type != kind {
+			t.Fatalf("普通流未识别 %s 快照", kind)
+		}
+	}
+}
+
+func TestStoredStreamUsagePreservesToolEvidence(t *testing.T) {
+	for _, kind := range []string{"response.output_item.added", "response.output_item.done"} {
+		payload := []byte(`{"type":"` + kind + `","item":{"type":"image_generation_call","id":"im"},"item_id":"im","output_index":0}`)
+		event, ok := ParseStoredStreamUsageEvent(payload, "owned")
+		if !ok || event.Type != kind || event.Item == nil || event.Item.ID != "im" || event.ItemID != "im" || event.OutputIndex == nil || *event.OutputIndex != 0 {
+			t.Fatalf("%s 缺少工具身份 %+v", kind, event)
+		}
+	}
+	payload := []byte(`{"type":"response.image_generation_call.partial_image","response_id":"owned","item_id":"im","output_index":1,"partial_image_index":2,"partial_image_b64":"data"}`)
+	event, ok := ParseStoredStreamUsageEvent(payload, "owned")
+	if !ok || event.ItemID != "im" || event.OutputIndex == nil || *event.OutputIndex != 1 || event.PartialImageIndex == nil || *event.PartialImageIndex != 2 {
+		t.Fatalf("缺少局部图像身份 %+v", event)
+	}
+}
+
+func TestStoredStreamUsageIgnoresUntrackedEvents(t *testing.T) {
+	for _, payload := range []string{
+		`{"type":"response.output_text.delta","delta":"response.completed","response":{"id":"owned"}}`,
+		`{"TYPE":"response.completed","response":{"id":"owned"}}`,
+		`{"type":"response.completed","type":null,"response":{"id":"owned"}}`,
+		`{"type":"response.image_generation_call.partial_image","partial_image_index":"invalid"}`,
+	} {
+		if event, ok := ParseStoredStreamUsageEvent([]byte(payload), "owned"); ok {
+			t.Fatalf("意外采纳事件 %s %+v", payload, event)
+		}
 	}
 }
 
@@ -260,17 +212,17 @@ func TestApplyResponsesStreamOutputItemBillingCoversSharedToolTypes(t *testing.T
 
 func TestApplyResponsesStreamOutputItemBillingCommitsCompletedWebSearchOnce(t *testing.T) {
 	usage := &types.Usage{}
-	tracker := &ToolBillingStreamTracker{}
+	tracker := &StreamUsageTracker{}
 	outputIndex := 2
 	added := &types.ResponsesOutput{ID: "ws_1", Type: types.InputTypeWebSearchCall, Status: "in_progress"}
 	done := &types.ResponsesOutput{ID: "ws_1", Type: types.InputTypeWebSearchCall, Status: "completed", Action: map[string]any{"type": "search"}}
 
-	_ = ApplyResponsesStreamOutputItemBillingWithToolTracker(usage, "response.output_item.added", added, "ws_1", &outputIndex, "", "high", tracker)
+	_ = tracker.Observe(usage, StreamUsageEvent{Type: "response.output_item.added", Item: added, ItemID: "ws_1", OutputIndex: &outputIndex})
 	if len(usage.ExtraBilling) != 0 {
 		t.Fatalf("in-progress web search must not be billed, got %+v", usage.ExtraBilling)
 	}
-	_ = ApplyResponsesStreamOutputItemBillingWithToolTracker(usage, "response.output_item.done", done, "ws_1", &outputIndex, "", "high", tracker)
-	_ = ApplyResponsesStreamOutputItemBillingWithToolTracker(usage, "response.output_item.done", done, "ws_1", &outputIndex, "", "high", tracker)
+	_ = tracker.Observe(usage, StreamUsageEvent{Type: "response.output_item.done", Item: done, ItemID: "ws_1", OutputIndex: &outputIndex})
+	_ = tracker.Observe(usage, StreamUsageEvent{Type: "response.output_item.done", Item: done, ItemID: "ws_1", OutputIndex: &outputIndex})
 	key := types.BuildExtraBillingKey(types.APIToolTypeWebSearchPreview, "high")
 	if usage.ExtraBilling[key].CallCount != 1 || !usage.HasProviderExtraBilling(key) {
 		t.Fatalf("completed web search must be billed exactly once, got %+v", usage.ExtraBilling)
@@ -304,11 +256,11 @@ func TestApplyResponsesStreamOutputItemBillingRetainsGAWebSearchService(t *testi
 
 func TestApplyResponsesStreamOutputItemBillingUsesOutputIndexIdentityFallback(t *testing.T) {
 	usage := &types.Usage{}
-	tracker := &ToolBillingStreamTracker{}
+	tracker := &SearchUsageTracker{}
 	outputIndex := 4
 	done := &types.ResponsesOutput{Type: types.InputTypeWebSearchCall, Status: "completed", Action: map[string]any{"type": "search"}}
-	_ = ApplyResponsesStreamOutputItemBillingWithToolTracker(usage, "response.output_item.done", done, "", &outputIndex, "", "", tracker)
-	_ = ApplyResponsesStreamOutputItemBillingWithToolTracker(usage, "response.output_item.done", done, "", &outputIndex, "", "", tracker)
+	_ = tracker.ObserveDone(usage, done, "", &outputIndex)
+	_ = tracker.ObserveDone(usage, done, "", &outputIndex)
 	key := types.BuildExtraBillingKey(types.APIToolTypeWebSearchPreview, "medium")
 	if usage.ExtraBilling[key].CallCount != 1 {
 		t.Fatalf("output index fallback must deduplicate one tool item, got %+v", usage.ExtraBilling)

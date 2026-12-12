@@ -14,10 +14,8 @@ type codexTurnUsageAccumulator struct {
 	seedPromptTokens       int
 	seedPromptTokenDetails types.PromptTokensDetails
 	observedResponsesUsage *types.ResponsesUsage
-	searchServiceType      string
-	searchType             string
 	imageTracker           commonresponses.ImageGenerationStreamTracker
-	toolTracker            commonresponses.ToolBillingStreamTracker
+	search                 commonresponses.SearchUsageTracker
 	toolUsage              types.Usage
 	emittedExtraBilling    map[string]int
 	emittedDiagnostics     map[string]bool
@@ -80,28 +78,19 @@ func (a *codexTurnUsageAccumulator) observeEvent(event *types.OpenAIResponsesStr
 	}
 	event = normalizeCodexUsageEvent(event)
 	event.Response.ApplyUsageAttribution(&a.toolUsage)
-	candidateImage := a.imageTracker
-	trackingErr := a.observeBillingFailure(independentDelivery, types.APIToolTypeImageGeneration, candidateImage.ObserveResponsesEvent(event))
-	a.imageTracker = candidateImage
-	if event.Type == "response.created" {
-		trackingErr = errors.Join(trackingErr, a.observeBillingFailure(independentDelivery, types.APIToolTypeWebSearchPreview, a.updateSearchBilling(event.Response)))
-	}
-	serviceType, billingType := a.searchServiceType, a.searchType
-	if serviceType == "" {
-		serviceType = types.APIToolTypeWebSearchPreview
-	}
+	trackingErr := a.observeBillingFailure(independentDelivery, types.APIToolTypeImageGeneration, a.imageTracker.ObserveResponsesEvent(event))
 	switch event.Type {
+	case "response.created", "response.queued", "response.in_progress":
+		a.toolUsage.ResponsesSearch.Observe(event.Response, false)
+		a.search.ObserveTools(event.Response)
 	case "response.output_item.done":
-		err := commonresponses.ApplyResponsesStreamOutputItemBillingWithToolTracker(&a.toolUsage, event.Type, event.Item, event.ItemID, event.OutputIndex, serviceType, billingType, &a.toolTracker)
-		trackingErr = errors.Join(trackingErr, a.observeBillingFailure(independentDelivery, serviceType, err))
+		err := a.search.ObserveDone(&a.toolUsage, event.Item, event.ItemID, event.OutputIndex)
+		trackingErr = errors.Join(trackingErr, a.observeBillingFailure(independentDelivery, a.search.Service(), err))
 	case "response.completed", "response.failed", "response.incomplete":
-		if service, kind := commonresponses.ResponsesSearchBilling(event.Response); service != "" {
-			serviceType, billingType = service, kind
-		}
-		err := commonresponses.ApplyResponsesTerminalOutputItemBillingWithToolTracker(&a.toolUsage, event.Response, serviceType, billingType, &a.toolTracker)
-		trackingErr = errors.Join(trackingErr, a.observeBillingFailure(independentDelivery, serviceType, err))
+		err := a.search.ObserveTerminal(&a.toolUsage, event.Response)
+		trackingErr = errors.Join(trackingErr, a.observeBillingFailure(independentDelivery, a.search.Service(), err))
 		imageUsage := &types.Usage{}
-		candidateImage.ApplyImageGenerationBilling(event.Response, imageUsage)
+		a.imageTracker.ApplyImageGenerationBilling(event.Response, imageUsage)
 		commonresponses.MergeResponsesExtraBillingMax(&a.toolUsage, imageUsage.ExtraBilling)
 		if event.Response != nil {
 			if usage := cloneCodexResponsesUsage(event.Response.Usage); usage != nil {
@@ -123,30 +112,6 @@ func (a *codexTurnUsageAccumulator) observeBillingFailure(independentDelivery bo
 		return nil
 	}
 	return fatal
-}
-
-func (a *codexTurnUsageAccumulator) updateSearchBilling(response *types.OpenAIResponsesResponses) error {
-	if a == nil {
-		return nil
-	}
-	serviceType, billingType := commonresponses.ResponsesSearchBilling(response)
-	if serviceType == "" {
-		return nil
-	}
-	if billingType == "" {
-		billingType = "medium"
-	}
-	serviceType = strings.TrimSpace(serviceType)
-	billingType = strings.TrimSpace(billingType)
-	if err := commonresponses.ValidateResponsesStreamToolBillingDimensions(serviceType, billingType); err != nil {
-		return common.ErrorWrapperLocal(err, commonresponses.ResponsesStreamTrackingFailureCode(err), http.StatusBadGateway)
-	}
-	// Web search price is keyed by service (and model tier), not context type.
-	// The type remains diagnostic; if pricing becomes type-dependent, its
-	// aggregate key and settlement contract must change together.
-	a.searchServiceType = strings.Clone(serviceType)
-	a.searchType = strings.Clone(billingType)
-	return nil
 }
 
 func normalizeCodexUsageEvent(event *types.OpenAIResponsesStreamResponses) *types.OpenAIResponsesStreamResponses {
@@ -195,6 +160,8 @@ func (a *codexTurnUsageAccumulator) ResolveUsage(response *types.OpenAIResponses
 	response.ApplyUsageAttribution(resolved)
 	resolved.MergeProviderAttribution(a.toolUsage.ResponseModel, a.toolUsage.ServiceTier)
 	resolved.AttributionConflict = resolved.AttributionConflict || a.toolUsage.AttributionConflict
+	a.toolUsage.ResponsesSearch.Observe(response, true)
+	resolved.ResponsesSearch = a.toolUsage.ResponsesSearch
 	resolved.ExtraBilling = cloneCodexExtraBilling(a.toolUsage.ExtraBilling)
 	for key, billing := range resolved.ExtraBilling {
 		resolved.MarkProviderExtraBilling(key, billing)
@@ -220,6 +187,7 @@ func (a *codexTurnUsageAccumulator) ResolveUsageEvent(response *types.OpenAIResp
 		ResponseModel:         resolved.ResponseModel,
 		ServiceTier:           resolved.ServiceTier,
 		ExtraBilling:          extraBilling,
+		ResponsesSearch:       resolved.ResponsesSearch,
 		BillingDiagnostics:    a.takeBillingDiagnosticsDelta(resolved.BillingDiagnostics),
 		ProviderExtraBilling:  providerExtraBillingEvidence(extraBilling),
 		ProviderTokenEvidence: resolved.HasProviderUsage(),
@@ -242,6 +210,7 @@ func (a *codexTurnUsageAccumulator) BillingUsageEvent() *types.UsageEvent {
 	}
 	return &types.UsageEvent{
 		ExtraBilling:         extraBilling,
+		ResponsesSearch:      a.toolUsage.ResponsesSearch,
 		BillingDiagnostics:   diagnostics,
 		ProviderExtraBilling: providerExtraBillingEvidence(extraBilling),
 	}

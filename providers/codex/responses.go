@@ -118,7 +118,7 @@ func (h *CodexResponsesStreamHandler) observeUsageEvent(dataLine string) error {
 	}
 
 	switch event.Type {
-	case "response.output_item.done":
+	case "response.created", "response.queued", "response.in_progress", "response.output_item.done":
 		mergeCodexAccumulatorBilling(h.Usage, h.accumulator)
 	case "response.completed", "response.failed", "response.incomplete":
 		if resolved := resolveCodexResponsesUsage(h.Usage, h.accumulator, event.Response); resolved != nil {
@@ -145,6 +145,7 @@ func mergeCodexAccumulatorBilling(usage *types.Usage, accumulator *codexTurnUsag
 		return
 	}
 	commonresponses.MergeResponsesExtraBillingMax(usage, accumulator.toolUsage.ExtraBilling)
+	usage.ResponsesSearch.Merge(accumulator.toolUsage.ResponsesSearch)
 	usage.MergeBillingDiagnostics(accumulator.toolUsage.BillingDiagnostics)
 	for key, billing := range accumulator.toolUsage.ExtraBilling {
 		usage.MarkProviderExtraBilling(key, billing)

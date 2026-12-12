@@ -4,8 +4,52 @@ import (
 	"testing"
 
 	"one-api/model"
+	"one-api/providers/openai"
 	"one-api/types"
 )
+
+func TestResponsesSearchStreamCountsDistinctCallsAcrossDeclarations(t *testing.T) {
+	const first = `{"id":"s1","type":"web_search_call","status":"completed","action":{"type":"search"}}`
+	const second = `{"id":"s2","type":"web_search_call","status":"completed","action":{"type":"search"}}`
+	const anonymous = `{"type":"web_search_call","status":"completed","action":{"type":"search"}}`
+	const ga = `{"type":"response.in_progress","response":{"id":"resp_a","tools":[{"type":"web_search"}],"tool_usage":{"web_search":{"num_requests":9}}}}`
+	const preview = `{"type":"response.queued","response":{"id":"resp_a","tools":[{"type":"web_search_preview"}]}}`
+	const done = `{"type":"response.output_item.done","response_id":"resp_a","item":` + first + `}`
+	const repeatGA = `{"type":"response.completed","response":{"id":"resp_a","tools":[{"type":"web_search"}],"output":[` + first + `]}}`
+	const repeatMixed = `{"type":"response.completed","response":{"id":"resp_a","tools":[{"type":"web_search"},{"type":"web_search_preview"}],"output":[` + first + `]}}`
+	const distinct = `{"type":"response.completed","response":{"id":"resp_a","tools":[{"type":"web_search_preview"}],"output":[` + second + `]}}`
+	const summary = `{"type":"response.completed","response":{"id":"resp_a","tool_usage":{"web_search":{"num_requests":1}}}}`
+	for _, test := range []struct {
+		name   string
+		frames []string
+		want   int64
+	}{
+		{"处理中的声明用于断流结算", []string{ga, done}, 5000},
+		{"处理中的声明用于终态汇总", []string{ga, done, summary}, 5000},
+		{"终态补充 preview 并重述同一项", []string{ga, done, repeatMixed}, 12500},
+		{"排队声明 preview 后终态改为 GA", []string{preview, done, repeatGA}, 12500},
+		{"终态只给出另一项", []string{ga, done, distinct}, 25000},
+		{"无身份的完成项和终态按累计数合并", []string{
+			`{"type":"response.output_item.done","item":` + anonymous + `}`,
+			`{"type":"response.completed","response":{"output":[` + anonymous + `]}}`,
+		}, 12500},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			q := componentTestQuota(t)
+			q.modelName = "gpt-4o"
+			model.PricingInstance.Prices[q.modelName] = &model.Price{Model: q.modelName, Type: model.TokensPriceType}
+			handler := &openai.OpenAIResponsesStreamHandler{Usage: &types.Usage{}}
+			for _, frame := range test.frames {
+				if err := handler.ObserveResponsesEvent("data: " + frame); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := q.EvaluateProviderUsage(handler.Usage); got.FinalQuota != test.want || len(q.extraBillingData) != 1 {
+				t.Fatalf("搜索扣费 %d，预期 %d，明细 %+v", got.FinalQuota, test.want, q.extraBillingData)
+			}
+		})
+	}
+}
 
 func TestResponsesSearchSummaryPricesOnlyProvenRequests(t *testing.T) {
 	const ga = `[{"type":"web_search"}]`

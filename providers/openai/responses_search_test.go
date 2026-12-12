@@ -39,3 +39,27 @@ func TestResponsesSearchSummaryWithoutTokensOrOutputPreservesWire(t *testing.T) 
 		t.Fatalf("unexpected provider evidence: %+v", provider.Usage)
 	}
 }
+
+func TestResponsesSearchStreamOnlyTrustsTerminalSummary(t *testing.T) {
+	h := &OpenAIResponsesStreamHandler{Usage: &types.Usage{}}
+	observe := func(payload string) {
+		t.Helper()
+		if err := h.ObserveResponsesEvent("data: " + payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	observe(`{"type":"response.created","response":{"tools":[{"type":"web_search"}],"tool_usage":{"web_search":{"num_requests":42}}}}`)
+	observe(`{"type":"response.image_generation_call.partial_image","item_id":"img","output_index":0,"partial_image_index":0,"response":{"tool_usage":{"web_search":{"num_requests":42}}}}`)
+	if h.Usage.ResponsesSearch.NumRequests != nil {
+		t.Fatal("intermediate response authorized tool summary")
+	}
+	observe(`{"type":"response.completed","response":{"usage":{"input_tokens":2,"output_tokens":3},"tool_usage":{"web_search":{"num_requests":1}}}}`)
+	observe(`{"type":"response.completed","response":{"usage":{"input_tokens":2,"output_tokens":3},"tool_usage":{"web_search":{"num_requests":1}}}}`)
+	if s := h.Usage.ResponsesSearch; !s.GA || s.Preview || s.NumRequests == nil || *s.NumRequests != 1 || s.Conflict {
+		t.Fatalf("early declaration or terminal summary lost: %+v", s)
+	}
+	observe(`{"type":"response.completed","response":{"tool_usage":{"web_search":{"num_requests":0}}}}`)
+	if !h.Usage.ResponsesSearch.Conflict || !h.Usage.HasProviderBaseUsage() {
+		t.Fatalf("conflicting search lost or erased token evidence: %+v", h.Usage)
+	}
+}

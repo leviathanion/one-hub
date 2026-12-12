@@ -363,29 +363,13 @@ func TestCodexTurnUsageAccumulatorRejectsTerminalToolOverflowAtomically(t *testi
 	}
 }
 
-func TestCodexTurnUsageAccumulatorIsolatesToolAliasConflict(t *testing.T) {
-	accumulator := newCodexTurnUsageAccumulator()
-	outputIndex := 0
-	err := accumulator.ObserveEvent(&types.OpenAIResponsesStreamResponses{
-		Type: "response.output_item.done", ItemID: "ws_top", OutputIndex: &outputIndex,
-		Item: &types.ResponsesOutput{ID: "ws_item", Type: types.InputTypeWebSearchCall, Status: "completed", Action: map[string]any{"type": "search"}},
-	})
-	if err != nil || !accumulator.toolUsage.HasExtraBillingConflict(types.APIToolTypeWebSearchPreview) {
-		t.Fatalf("unexpected tool alias conflict error: %#v", err)
-	}
-	if len(accumulator.toolUsage.ExtraBilling) != 0 {
-		t.Fatalf("tool alias conflict changed accumulator state: %+v", accumulator)
-	}
-}
-
 func TestCodexTurnUsageAccumulatorBoundsAndAllowsSearchDimensionChanges(t *testing.T) {
 	oversized := newCodexTurnUsageAccumulator()
 	err := oversized.ObserveEvent(&types.OpenAIResponsesStreamResponses{
 		Type: "response.created", Response: &types.OpenAIResponsesResponses{Tools: []types.ResponsesTools{{Type: types.APIToolTypeWebSearchPreview, SearchContextSize: strings.Repeat("x", 257)}}},
 	})
-	var apiErr *types.OpenAIErrorWithStatusCode
-	if !errors.As(err, &apiErr) || apiErr.Code != "provider_usage_state_limit" || oversized.searchServiceType != "" || oversized.searchType != "" {
-		t.Fatalf("oversized search dimension was retained: err=%#v accumulator=%+v", err, oversized)
+	if err != nil {
+		t.Fatalf("oversized display field interrupted the stream: %v", err)
 	}
 
 	changing := newCodexTurnUsageAccumulator()
@@ -412,7 +396,7 @@ func TestCodexTurnUsageAccumulatorBoundsAndAllowsSearchDimensionChanges(t *testi
 		})
 	}
 	searchKey := types.BuildExtraBillingKey(types.APIToolTypeWebSearchPreview, "low")
-	if err != nil || changing.searchType != "low" || changing.toolUsage.ExtraBilling[searchKey].CallCount != 2 {
+	if err != nil || changing.toolUsage.ExtraBilling[searchKey].CallCount != 2 {
 		t.Fatalf("bounded search dimension change was not accepted: err=%#v accumulator=%+v", err, changing)
 	}
 }

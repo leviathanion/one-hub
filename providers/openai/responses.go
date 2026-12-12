@@ -35,12 +35,9 @@ type OpenAIResponsesStreamHandler struct {
 	ServiceTier string
 	MessageID   string
 
-	searchType         string
-	searchServiceType  string
-	imageTracker       commonresponses.ImageGenerationStreamTracker
-	toolBillingTracker commonresponses.ToolBillingStreamTracker
-	toolIndex          int
-	hasToolCall        bool
+	tracker     commonresponses.StreamUsageTracker
+	toolIndex   int
+	hasToolCall bool
 }
 
 var (
@@ -526,13 +523,6 @@ func (h *OpenAIResponsesStreamHandler) HandlerResponsesStreamWithEmitter(rawLine
 }
 
 func (h *OpenAIResponsesStreamHandler) ObserveResponsesEvent(rawEvent string) error {
-	if err := h.observeResponsesEvent(rawEvent); err != nil {
-		return responsesUsageTrackingError(err)
-	}
-	return nil
-}
-
-func (h *OpenAIResponsesStreamHandler) observeResponsesEvent(rawEvent string) error {
 	payload, ok := commonresponses.SSEDataPayload(rawEvent)
 	if !ok {
 		return nil
@@ -546,47 +536,10 @@ func (h *OpenAIResponsesStreamHandler) observeResponsesEvent(rawEvent string) er
 	if !ok {
 		return nil
 	}
-	serviceType, searchType := commonresponses.ResponsesSearchBilling(openaiResponse.Response)
-	if openaiResponse.Type == "response.created" && serviceType != "" {
-		if err := commonresponses.ValidateResponsesStreamToolBillingDimensions(serviceType, searchType); err != nil {
-			return err
-		}
+	if err := h.tracker.Observe(h.Usage, openaiResponse); err != nil {
+		return responsesUsageTrackingError(err)
 	}
-	candidateImage := h.imageTracker
-	imageErr := candidateImage.ObserveUsageEvent(openaiResponse)
-	trackingErr := commonresponses.ObserveBillingFailure(h.Usage, types.APIToolTypeImageGeneration, imageErr)
-	switch openaiResponse.Type {
-	case "response.created":
-		if h.Usage != nil && openaiResponse.Response != nil {
-			openaiResponse.Response.ApplyUsageAttribution(h.Usage)
-		}
-		if serviceType != "" {
-			h.searchServiceType = strings.Clone(serviceType)
-			h.searchType = strings.Clone(searchType)
-		}
-	case "response.output_item.added", "response.output_item.done":
-		if err := commonresponses.ApplyResponsesStreamOutputItemBillingWithToolTracker(h.Usage, openaiResponse.Type, openaiResponse.Item, openaiResponse.ItemID, openaiResponse.OutputIndex, h.searchServiceType, h.searchType, &h.toolBillingTracker); err != nil {
-			service := h.searchServiceType
-			if service == "" {
-				service = types.APIToolTypeWebSearchPreview
-			}
-			trackingErr = errors.Join(trackingErr, commonresponses.ObserveBillingFailure(h.Usage, service, err))
-		}
-	default:
-		// This observer is the provider-owned acceptance boundary for Responses
-		// stream usage. Decode presence alone is not billing authority; only usage
-		// carried by an accepted terminal response is marked before the shared
-		// projection copies its fields into the attempt-local Usage. Partial image
-		// events may carry a response snapshot for tracker context, but they are
-		// not a token terminal and cannot authorize token billing.
-		terminalUsageEvent := openaiResponse.Type == "response.completed" || openaiResponse.Type == "response.failed" || openaiResponse.Type == "response.incomplete"
-		if terminalUsageEvent && openaiResponse.Response != nil && openaiResponse.Response.Usage != nil {
-			openaiResponse.Response.Usage.MarkProviderReported()
-		}
-		commonresponses.ApplyResponsesUsageWithImageTracker(h.Usage, openaiResponse.Response, &candidateImage)
-	}
-	h.imageTracker = candidateImage
-	return trackingErr
+	return nil
 }
 
 func responsesUsageTrackingError(err error) error {
