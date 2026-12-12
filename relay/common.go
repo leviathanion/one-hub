@@ -760,6 +760,17 @@ func isStreamTerminalEOF(err error) bool {
 	return err == nil || errors.Is(err, io.EOF)
 }
 
+// SSE 只在流首识别一次 BOM。若代理已发心跳，上游 BOM 不再位于下游流首。
+func splitSSEStart(c *gin.Context, data string, first bool) (prefix, event string) {
+	if !first || !strings.HasPrefix(data, requester.SSEUTF8BOM) {
+		return "", data
+	}
+	if c.Writer.Size() <= 0 {
+		prefix = requester.SSEUTF8BOM
+	}
+	return prefix, data[len(requester.SSEUTF8BOM):]
+}
+
 func responseStreamClient(c *gin.Context, stream requester.StreamReaderInterface[string], endHandler StreamEndHandler, observers ...func(string)) (firstResponseTime time.Time, errWithOP *types.OpenAIErrorWithStatusCode) {
 	credentials := requestctx.ProviderCredentials(c)
 	applyProviderResponseHeaders(c)
@@ -781,18 +792,12 @@ func responseStreamClient(c *gin.Context, stream requester.StreamReaderInterface
 	handleData := func(data string) error {
 		payload := data
 		hasPayload := true
-		bom := ""
+		var bom, eventName string
 		var apiErr *types.OpenAIErrorWithStatusCode
 		var rawPayload []byte
 		if rawSSEEvents {
-			if !isFirstResponse && strings.HasPrefix(data, requester.SSEUTF8BOM) {
-				data = data[len(requester.SSEUTF8BOM):]
-				// SSE 只在整个流开头识别 BOM。代理已发送心跳时，去掉上游的流首标记。
-				if c.Writer.Size() <= 0 {
-					bom = requester.SSEUTF8BOM
-				}
-			}
-			payload, hasPayload = commonresponses.SSEDataPayload(data)
+			bom, data = splitSSEStart(c, data, !isFirstResponse)
+			eventName, payload, hasPayload = commonresponses.SSEEventFields(data)
 			if hasPayload && strings.TrimSpace(payload) == "[DONE]" {
 				hasPayload = false
 			}
@@ -819,7 +824,7 @@ func responseStreamClient(c *gin.Context, stream requester.StreamReaderInterface
 		}
 		streamData := ""
 		if rawSSEEvents {
-			streamData = bom + redactProviderSSEPayload(data, rawPayload, hasPayload, credentials...)
+			streamData = bom + redactProviderSSEPayload(data, eventName, rawPayload, hasPayload, credentials...)
 		} else {
 			if apiErr != nil {
 				safe, _ := providerresponse.SanitizeErrorPayload(rawPayload, credentials...)
@@ -1035,6 +1040,7 @@ func responseGeneralStreamClientWithObserverResult(c *gin.Context, stream reques
 	errOpen := errChan != nil
 
 	handleData := func(data string) error {
+		bom, data := splitSSEStart(c, data, !isFirstResponse)
 		if !isFirstResponse {
 			firstResponseTime = time.Now()
 			isFirstResponse = true
@@ -1046,7 +1052,7 @@ func responseGeneralStreamClientWithObserverResult(c *gin.Context, stream reques
 		case <-c.Request.Context().Done():
 			return c.Request.Context().Err()
 		default:
-			if _, err := streamWriter.WriteString(data); err != nil {
+			if _, err := streamWriter.WriteString(bom + data); err != nil {
 				return err
 			}
 			if onDelivered != nil {
@@ -1168,23 +1174,14 @@ func providerSSETransform(c *gin.Context) func(string) string {
 }
 
 func redactProviderSSEEvent(data string, credentials ...string) string {
-	payload, hasData := commonresponses.SSEDataPayload(data)
-	return redactProviderSSEPayload(data, []byte(payload), hasData, credentials...)
+	name, payload, hasData := commonresponses.SSEEventFields(data)
+	return redactProviderSSEPayload(data, name, []byte(payload), hasData, credentials...)
 }
 
 // 只修改 data 中的错误对象；非 data 字段、正文及无法处理的事件原样交付。
-func redactProviderSSEPayload(data string, payload []byte, hasData bool, credentials ...string) string {
+func redactProviderSSEPayload(data, eventName string, payload []byte, hasData bool, credentials ...string) string {
 	if !hasData {
 		return data
-	}
-	var eventName string
-	for remaining := data; remaining != ""; {
-		line, rest := requester.SplitSSELine(remaining)
-		remaining = rest
-		name, value, _ := strings.Cut(requester.SSELineContent(line), ":")
-		if name == "event" {
-			eventName = strings.TrimPrefix(value, " ")
-		}
 	}
 	var safePayload []byte
 	var changed bool
