@@ -3,6 +3,7 @@ package openai
 import (
 	"bytes"
 	"encoding/json"
+	"mime"
 	"net/http"
 	"one-api/common"
 	"one-api/common/config"
@@ -10,6 +11,23 @@ import (
 	commonresponses "one-api/common/responses"
 	"one-api/types"
 )
+
+// ImageResourceOperation 同时决定编辑请求的绑定方式和文件授权范围。
+// 仅 multipart 编辑返回空操作，其文件由表单上传。
+func ImageResourceOperation(relayMode int, contentType string) (string, *types.OpenAIErrorWithStatusCode) {
+	if relayMode != config.RelayModeImagesEdits {
+		return "images", nil
+	}
+	if mediaType, _, err := mime.ParseMediaType(contentType); err == nil {
+		switch mediaType {
+		case "application/json":
+			return "images_edits", nil
+		case "multipart/form-data":
+			return "", nil
+		}
+	}
+	return "", common.StringErrorWrapperLocal("image edits require a valid application/json or multipart/form-data Content-Type", "invalid_image_request", http.StatusBadRequest)
+}
 
 // Authorize the actual body after channel overlays; inspecting the initial DTO
 // alone would allow a custom parameter to inject an unowned voice or audio ID.
@@ -21,7 +39,11 @@ func (p *OpenAIProvider) authorizeMediaRequestBody(req *http.Request, relayMode 
 	case config.RelayModeChatCompletions:
 		operation = "chat"
 	case config.RelayModeImagesEdits, config.RelayModeImagesGenerations, config.RelayModeImagesVariations:
-		operation = "images"
+		var apiErr *types.OpenAIErrorWithStatusCode
+		operation, apiErr = ImageResourceOperation(relayMode, req.Header.Get("Content-Type"))
+		if apiErr != nil || operation == "" {
+			return apiErr
+		}
 	default:
 		return nil
 	}

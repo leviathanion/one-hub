@@ -1,12 +1,12 @@
 package relay
 
 import (
-	"mime"
 	"net/http"
-	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/gin-gonic/gin/binding"
 	"one-api/common"
+	"one-api/common/config"
 	"one-api/common/providerresponse"
 	"one-api/model"
 	"one-api/providers"
@@ -14,19 +14,26 @@ import (
 	"one-api/types"
 )
 
-func prepareImageRequest(c *gin.Context) error {
-	if c == nil || c.Request == nil {
-		return nil
+func prepareImageRequest(c *gin.Context, relayMode int, request any) error {
+	operation, apiErr := openai.ImageResourceOperation(relayMode, c.Request.Header.Get("Content-Type"))
+	if apiErr != nil {
+		return apiErr
 	}
-	body, exists := common.GetCanonicalRequestBody(c)
-	if !exists {
-		return nil
+	var err error
+	if relayMode == config.RelayModeImagesEdits {
+		// Gin 默认按大小写选择绑定器，编辑请求须与文件授权使用同一 MIME 判定。
+		if operation == "" {
+			return common.UnmarshalBodyReusableWith(c, request, binding.FormMultipart)
+		}
+		err = common.UnmarshalBodyReusableWith(c, request, binding.JSON)
+	} else {
+		err = common.UnmarshalBodyReusable(c, request)
 	}
-	mediaType, _, _ := mime.ParseMediaType(c.Request.Header.Get("Content-Type"))
-	if strings.EqualFold(mediaType, "application/json") {
-		return prepareResourceRequest(c, body, "images")
+	if err != nil {
+		return err
 	}
-	return nil
+	body, _ := common.GetCanonicalRequestBody(c)
+	return prepareResourceRequest(c, body, operation)
 }
 
 func imageStreamIntent(c *gin.Context) bool {

@@ -24,10 +24,7 @@ func NewRelayImageGenerations(c *gin.Context) *relayImageGenerations {
 }
 
 func (r *relayImageGenerations) setRequest() error {
-	if err := common.UnmarshalBodyReusable(r.c, &r.request); err != nil {
-		return err
-	}
-	if err := prepareImageRequest(r.c); err != nil {
+	if err := prepareImageRequest(r.c, config.RelayModeImagesGenerations, &r.request); err != nil {
 		return err
 	}
 

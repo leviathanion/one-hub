@@ -124,6 +124,34 @@ func TestResourceRequestRejectsOwnerConflictsAndUnauthorizedReferences(t *testin
 	}
 }
 
+func TestImageMarkupOwnerOnlyRoutesJSONEdits(t *testing.T) {
+	setupRelayTestDB(t, &model.ResourceOwner{})
+	seedRequestResource(t, "file", " markup ", 1, 7)
+	raw := []byte(`{"model":"gpt-image-1","markup":{"file_id":" markup "},"future":{"markup":{"file_id":"business"}}}`)
+	edit := resourceRequestContext(raw, 1)
+	if err := NewRelayImageEdits(edit).setRequest(); err != nil || edit.GetInt(relay_util.ResourceOwnerChannelKey) != 7 {
+		t.Fatalf("markup route=%d err=%v", edit.GetInt(relay_util.ResourceOwnerChannelKey), err)
+	}
+	other := resourceRequestContext(raw, 2)
+	if code := resourceRequestErrorCode(t, NewRelayImageEdits(other).setRequest()); code != "resource_not_found" {
+		t.Fatalf("other user's markup accepted: %v", code)
+	}
+	conflicting := resourceRequestContext(raw, 2)
+	conflicting.Request.Header.Set("Content-Type", "application/json; charset=utf-8; charset=ascii")
+	if code := resourceRequestErrorCode(t, NewRelayImageEdits(conflicting).setRequest()); code != "invalid_image_request" {
+		t.Fatalf("ambiguous JSON Content-Type bypassed authorization: %v", code)
+	}
+	generation := resourceRequestContext(raw, 2)
+	if err := NewRelayImageGenerations(generation).setRequest(); err != nil || generation.GetInt(relay_util.ResourceOwnerChannelKey) != 0 {
+		t.Fatalf("generation interpreted markup: %v", err)
+	}
+	multipart := resourceRequestContext([]byte("--x\r\nContent-Disposition: form-data; name=\"markup\"\r\n\r\n{\"file_id\":\"unknown\"}\r\n--x--\r\n"), 2)
+	multipart.Request.Header.Set("Content-Type", "multipart/form-data; boundary=x")
+	if err := NewRelayImageEdits(multipart).setRequest(); err != nil || multipart.GetInt(relay_util.ResourceOwnerChannelKey) != 0 {
+		t.Fatalf("multipart interpreted markup: %v", err)
+	}
+}
+
 func TestResponsesWSFirstCreateRejectsUnownedAudioBeforeOpen(t *testing.T) {
 	setupRelayTestDB(t, &model.ResourceOwner{})
 	frame, err := responsesws.ParseRawResponsesCreateFrame([]byte(`{"type":"response.create","model":"gpt-5","input":[{"role":"user","content":[{"type":"input_audio","file_id":"missing"}]}]}`))

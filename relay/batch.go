@@ -545,13 +545,14 @@ func scanBatchInput(ctx context.Context, c *gin.Context, p providersBase.Provide
 			return errors.New("batch model mapping would require rewriting the input file")
 		}
 		operation := ""
-		if line.URL == "/v1/responses" {
+		switch line.URL {
+		case "/v1/responses":
 			operation = "responses"
-		}
-		if line.URL == "/v1/chat/completions" {
+		case "/v1/chat/completions":
 			operation = "chat"
-		}
-		if strings.HasPrefix(line.URL, "/v1/images/") {
+		case "/v1/images/edits":
+			operation = "images_edits"
+		case "/v1/images/generations":
 			operation = "images"
 		}
 		if operation != "" {

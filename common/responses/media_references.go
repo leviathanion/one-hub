@@ -10,7 +10,7 @@ func MediaResourceReferences(body map[string]any, operation string) []ResourceRe
 	case "chat":
 		addReference(&refs, "custom_voice", "audio.voice.id", object(object(body["audio"])["voice"])["id"])
 		refs = append(refs, ChatMessageResourceReferences(body["messages"])...)
-	case "images":
+	case "images", "images_edits":
 		// JSON image operations name these input slots explicitly. Their URLs,
 		// inline data and unknown union members are not interpreted as IDs.
 		for _, field := range []string{"images", "image", "mask"} {
@@ -22,6 +22,9 @@ func MediaResourceReferences(body map[string]any, operation string) []ResourceRe
 			} else {
 				addReference(&refs, "file", field+".file_id", object(value)["file_id"])
 			}
+		}
+		if operation == "images_edits" {
+			addReference(&refs, "file", "markup.file_id", object(body["markup"])["file_id"])
 		}
 	case "realtime":
 		field := ""

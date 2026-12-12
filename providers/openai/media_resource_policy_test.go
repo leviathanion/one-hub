@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -109,11 +110,42 @@ func TestRealtimeVoiceReferencesAuthorizedBeforeSettingsAndCreate(t *testing.T) 
 	}
 }
 
+func TestImageEditRejectsAmbiguousJSONContentTypeBeforeSend(t *testing.T) {
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	raw := `{"model":"image","images":[{"file_id":"image"}],"mask":{"file_id":"mask"},"markup":{"file_id":"markup"}}`
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/images/edits", strings.NewReader(raw))
+	ctx.Request.Header.Set("Content-Type", "application/json; charset=utf-8; charset=ascii")
+	proxy := ""
+	p := CreateOpenAIProvider(&model.Channel{Type: config.ChannelTypeOpenAI, Key: "test", Proxy: &proxy}, "https://api.openai.com")
+	p.SetContext(ctx)
+	req, apiErr := p.getRequestImageBody(config.RelayModeImagesEdits, "image", &types.ImageEditRequest{Model: "image"})
+	if req != nil || apiErr == nil || apiErr.Code != "invalid_image_request" || !apiErr.LocalError {
+		t.Fatalf("req=%v err=%v", req, apiErr)
+	}
+}
+
+func TestImageEditModelRewriteRejectsUnownedMarkup(t *testing.T) {
+	raw := `{"model":"original","markup":{"file_id":"file_markup"},"future":1e999}`
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/images/edits", strings.NewReader(raw))
+	ctx.Request.Header.Set("Content-Type", "application/json; charset=utf-8")
+	policy := &recordingMediaPolicy{err: errors.New("owner denied")}
+	requestctx.SetResourceReferencePolicy(ctx, policy)
+	proxy := ""
+	p := CreateOpenAIProvider(&model.Channel{Type: config.ChannelTypeOpenAI, Key: "test", Proxy: &proxy}, "https://api.openai.com")
+	p.SetContext(ctx)
+	p.SetOriginalModel("original")
+	req, apiErr := p.getRequestImageBody(config.RelayModeImagesEdits, "mapped", &types.ImageEditRequest{Model: "mapped"})
+	if req != nil || apiErr == nil || !slices.Equal(policy.refs, []string{"file:file_markup"}) {
+		t.Fatalf("req=%v err=%v refs=%v", req, apiErr, policy.refs)
+	}
+}
+
 func TestImageJSONFinalRequestAuthorizesFileSlots(t *testing.T) {
 	for _, mode := range []int{config.RelayModeImagesEdits, config.RelayModeImagesVariations, config.RelayModeImagesGenerations} {
 		t.Run(string(rune('a'+mode)), func(t *testing.T) {
 			for _, allow := range []bool{false, true} {
-				raw := `{"model":"gpt-image-1","images":[{"file_id":"file_a"}],"mask":{"file_id":"file_mask"},"extra":{"file_id":"business"}}`
+				raw := `{"model":"gpt-image-1","images":[{"file_id":"file_a"}],"mask":{"file_id":"file_mask"},"markup":{"file_id":" file_markup "},"extra":{"file_id":"business"}}`
 				ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 				ctx.Request = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(raw))
 				ctx.Request.Header.Set("Content-Type", "application/json")
@@ -144,8 +176,12 @@ func TestImageJSONFinalRequestAuthorizesFileSlots(t *testing.T) {
 				if apiErr != nil {
 					t.Fatal(apiErr)
 				}
-				if len(policy.refs) != 2 || policy.refs[0] != "file:file_a" || policy.refs[1] != "file:file_mask" {
-					t.Fatalf("refs=%v", policy.refs)
+				want := []string{"file:file_a", "file:file_mask"}
+				if mode == config.RelayModeImagesEdits {
+					want = append(want, "file: file_markup ")
+				}
+				if !slices.Equal(policy.refs, want) {
+					t.Fatalf("refs=%v want=%v", policy.refs, want)
 				}
 				wire, err := io.ReadAll(req.Body)
 				_ = req.Body.Close()

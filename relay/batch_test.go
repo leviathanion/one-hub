@@ -448,6 +448,8 @@ func TestBatchInputResourceAuthorizationByEndpoint(t *testing.T) {
 		endpoint, fields string
 		allow            bool
 	}{
+		{"/v1/images/edits", `"markup":{"file_id":"another_channel"}`, false},
+		{"/v1/images/generations", `"markup":{"file_id":"another_channel"}`, true},
 		{"/v1/responses", `"input":[{"role":"user","content":[{"type":"input_audio","file_id":"missing"}]}]`, false},
 		{"/v1/responses", `"input":[{"type":"additional_tools","tools":[{"type":"file_search","vector_store_ids":["vs"]}]}]`, false},
 		{"/v1/chat/completions", `"messages":[{"role":"user","content":[{"type":"input_audio","file_id":"missing"}]}]`, true},
