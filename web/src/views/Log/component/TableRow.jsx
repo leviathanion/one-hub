@@ -12,7 +12,7 @@ import { useLogType } from '../type/LogType';
 import { useTranslation } from 'react-i18next';
 import QuotaWithDetailRow from './QuotaWithDetailRow';
 import QuotaWithDetailContent from './QuotaWithDetailContent';
-import { calculatePrice, calculateTokenBreakdown, getBasePriceRatio } from './quotaDetail';
+import { calculatePrice, calculateTokenBreakdown, formatIncludedUsage, getBasePriceRatio } from './quotaDetail';
 import { styled } from '@mui/material/styles';
 
 function renderType(type, logTypes, t) {
@@ -65,7 +65,7 @@ function requestTSLabelOptions(request_ts) {
 }
 
 export default function LogTableRow({ item, userIsAdmin, userGroup, columnVisibility }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const LogType = useLogType();
   let request_time = item.request_time / 1000;
   let request_time_str = request_time.toFixed(2) + ' S';
@@ -83,7 +83,7 @@ export default function LogTableRow({ item, userIsAdmin, userGroup, columnVisibi
     request_ts_str = `${request_ts.toFixed(2)} t/s`;
   }
 
-  const { totalInputTokens, totalOutputTokens, show, tokenDetails } = useMemo(() => calculateTokenBreakdown(item), [item]);
+  const tokenBreakdown = useMemo(() => calculateTokenBreakdown(item), [item]);
 
   // 计算当前实际渲染的列数，用于展开行跨列。
   const colCount = Object.entries(columnVisibility).filter(
@@ -159,9 +159,7 @@ export default function LogTableRow({ item, userIsAdmin, userGroup, columnVisibi
             </Stack>
           </TableCell>
         )}
-        {columnVisibility.message && (
-          <TableCell sx={{ p: '10px 8px' }}>{viewInput(item, t, totalInputTokens, totalOutputTokens, show, tokenDetails)}</TableCell>
-        )}
+        {columnVisibility.message && <TableCell sx={{ p: '10px 8px' }}>{viewInput(item, t, i18n.language, tokenBreakdown)}</TableCell>}
         {columnVisibility.completion && <TableCell sx={{ p: '10px 8px' }}>{item.completion_tokens || ''}</TableCell>}
         {columnVisibility.quota && (
           <TableCell sx={{ p: '10px 8px' }}>
@@ -280,14 +278,18 @@ const MetadataTypography = styled(Typography)(({ theme }) => ({
   }
 }));
 
-function viewInput(item, t, totalInputTokens, totalOutputTokens, show, tokenDetails) {
+function viewInput(item, t, locale, { totalInputTokens, totalOutputTokens, show, tokenDetails }) {
   const { prompt_tokens } = item;
 
   if (!prompt_tokens) return '';
   if (!show) return prompt_tokens;
 
-  const tooltipContent = tokenDetails.map(({ key, label, tokens, value, rate, labelParams }) => (
-    <MetadataTypography key={key}>{`${t(label, labelParams)}: ${value} *  (${rate} - 1) = ${tokens}`}</MetadataTypography>
+  const tooltipContent = tokenDetails.map((part) => (
+    <MetadataTypography key={part.key}>
+      {part.tokens === undefined
+        ? `${t('logPage.quotaDetail.' + part.bucket)} · ${formatIncludedUsage(part, t, locale)}`
+        : `${t(part.label, part.labelParams)}: ${part.value} *  (${part.rate} - 1) = ${part.tokens}`}
+    </MetadataTypography>
   ));
 
   return (

@@ -65,6 +65,8 @@ const EXTRA_TOKEN_FIELDS = [
   },
   ...[
     ['cache_write_tokens', 'input'],
+    ['ttl_30m_tokens', 'input'],
+    ['ttl_12h_tokens', 'input'],
     ['ephemeral_5m_input_tokens', 'input'],
     ['ephemeral_1h_input_tokens', 'input'],
     ['tool_use_prompt_tokens', 'input'],
@@ -101,9 +103,21 @@ export function formatBillingNumber(value, locale) {
   return new Intl.NumberFormat(locale?.replaceAll('_', '-'), { maximumFractionDigits: 6 }).format(value);
 }
 
+export function formatIncludedUsage({ key, value, ratio }, t, locale) {
+  const text = (key, values) => t('logPage.quotaDetail.' + key, values);
+  return text('includedUsage', {
+    name: text('tokenKinds.' + key),
+    countText: formatBillingNumber(value, locale),
+    price: ratio === null ? text('notRecorded') : text('perMillionTokens', { price: calculatePrice(ratio, 1, false) })
+  });
+}
+
 export function getGroupRatio(metadata) {
   return toNumber(metadata?.group_ratio, 1);
 }
+
+const validNumber = (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0;
+const groupedRatio = (value, groupRatio) => (validNumber(value) && validNumber(value * groupRatio) ? value * groupRatio : null);
 
 export function getTokenBillingDetails(metadata) {
   const details = metadata?.token_billing;
@@ -155,6 +169,8 @@ export function calculateTokenBreakdown(item) {
   let totalInputTokens = promptTokens;
   let totalOutputTokens = completionTokens;
   let show = false;
+  const recorded = getTokenBillingDetails(metadata);
+  const groupRatio = getGroupRatio(metadata);
 
   const tokenDetails = EXTRA_TOKEN_FIELDS.map(({ key, label, ratioKey, bucket }) => {
     const value = toNumber(metadata[key]);
@@ -162,6 +178,14 @@ export function calculateTokenBreakdown(item) {
       return null;
     }
 
+    // 计费单位已包含条件倍率，分项基础倍率无法还原本次调整量。
+    if (recorded?.units_include_rules) {
+      if (recorded.status !== 'priceable') return null;
+      show = true;
+      return { key, bucket, value, ratio: groupedRatio(metadata.effective_extra_ratios?.[key], groupRatio) };
+    }
+
+    const bucketRatio = groupedRatio(metadata[`${bucket}_ratio`], groupRatio);
     const rate = toNumber(metadata[ratioKey], 1);
     const tokens = value * (rate - 1);
     if (tokens !== 0) {
@@ -180,11 +204,11 @@ export function calculateTokenBreakdown(item) {
       tokens,
       value,
       rate,
+      ratio: bucketRatio !== null && validNumber(metadata[ratioKey]) ? bucketRatio * rate : null,
       labelParams: { ratio: rate }
     };
   }).filter(Boolean);
 
-  const recorded = getTokenBillingDetails(metadata);
   return {
     totalInputTokens: recorded ? recorded.input_units : totalInputTokens,
     totalOutputTokens: recorded ? recorded.output_units : totalOutputTokens,
@@ -311,8 +335,7 @@ export function getBillingCostRows(item) {
   const groupRatio = getGroupRatio(metadata);
   const details = getTokenBillingDetails(metadata);
   const breakdown = calculateTokenBreakdown(item);
-  const validNumber = (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0;
-  const rate = (value) => (validNumber(value) && validNumber(value * groupRatio) ? value * groupRatio : null);
+  const rate = (value) => groupedRatio(value, groupRatio);
   const groupMultipliers = groupRatio === 1 ? [] : [groupRatio];
   let rows;
   if (metadata.price_type === 'times') {
@@ -354,16 +377,7 @@ export function getBillingCostRows(item) {
           : ratio !== null && validNumber(count) && validNumber(units) && completeRates
             ? new Decimal(units).mul(details?.units_include_rules ? rate(details[`base_${bucket}_ratio`]) : ratio).toNumber()
             : null,
-        adjustments: notCharged
-          ? []
-          : parts.map((part) => ({
-              ...part,
-              ratio: details?.units_include_rules
-                ? rate(metadata.effective_extra_ratios?.[part.key])
-                : ratio !== null && validNumber(metadata[`${part.key}_ratio`])
-                  ? ratio * metadata[`${part.key}_ratio`]
-                  : null
-            }))
+        adjustments: notCharged ? [] : parts
       };
     });
   }
