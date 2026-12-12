@@ -220,6 +220,20 @@ func TestResponsesWSParallelErrorDiagnosticsHaveBoundedStorage(t *testing.T) {
 	}
 }
 
+func TestResponsesWSResourceOwnerIgnoresCaseVariantID(t *testing.T) {
+	a, conn := newObservedTestActor(t)
+	attempt := addObservedTestWork(t, a, "stored", "", "")
+	attempt.RequireStoredOwner = true
+	observedProviderFrame(t, a, conn, `{"type":"response.created","response":{"id":"resp_actual","ID":"extension"}}`)
+	if owner, err := model.GetResponseOwner(a.logContext(), "resp_actual", 1); err != nil || owner.ChannelID != 17 {
+		t.Fatalf("响应未绑定到原渠道，owner=%+v err=%v", owner, err)
+	}
+	observedProviderFrame(t, a, conn, `{"type":"response.completed","response":{"id":"resp_actual","ID":"extension","status":"completed"}}`)
+	if _, err := model.GetResponseOwner(a.logContext(), "extension", 1); err == nil {
+		t.Fatal("扩展字段 ID 被登记为响应资源")
+	}
+}
+
 func TestResponsesWSParallelConflictingAccountingIDDoesNotReplaceResourceOwner(t *testing.T) {
 	a, conn := newObservedTestActor(t)
 	attempt := addObservedTestWork(t, a, "request", "", "")

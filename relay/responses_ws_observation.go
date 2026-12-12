@@ -346,7 +346,7 @@ func (a *ResponsesWSSessionActor) observeParallelDownstream(event ResponsesWSEve
 	if event.Frame.Kind() == responsesws.FrameKindText && json.Unmarshal(payload, &object) == nil {
 		_ = json.Unmarshal(object["type"], &eventType)
 	}
-	id := responsesWSPayloadResponseID(payload)
+	id, resourceID := responsesws.ProviderResponseIDs(payload)
 	work := a.observation.byResponse(id)
 	if eventType == "response.created" {
 		work = a.bindObservedResponse(object, id)
@@ -381,16 +381,12 @@ func (a *ResponsesWSSessionActor) observeParallelDownstream(event ResponsesWSEve
 	}
 	// Even unattributable billing has an authenticated connection owner. Persist
 	// the resource before its first delivery; do not infer a work or price from it.
-	var resource struct {
-		ID string `json:"id"`
-	}
-	_ = json.Unmarshal(object["response"], &resource)
-	if (eventType == "response.created" || terminal) && resource.ID != "" {
-		if attempt != nil && attempt.SeenProviderResponseID == resource.ID {
-			if !a.ensureProviderResponseDelivery(attempt, event) {
+	if (eventType == "response.created" || terminal) && resourceID != "" {
+		if attempt != nil && attempt.SeenProviderResponseID == resourceID {
+			if !a.ensureProviderResponseDelivery(attempt, resourceID) {
 				return
 			}
-		} else if apiErr := persistStoredResponseOwner(a.Context(), resource.ID, a.upstream.channelID); apiErr != nil {
+		} else if apiErr := persistStoredResponseOwner(a.Context(), resourceID, a.upstream.channelID); apiErr != nil {
 			a.writeProxyLocal(responsesWSErrorFromOpenAI(apiErr))
 			a.close("responses_owner_persist_failed")
 			return

@@ -891,7 +891,7 @@ type OpenAIResponsesResponses struct {
 	CreatedAt            any               `json:"created_at,omitempty"`
 	Conversation         any               `json:"conversation,omitempty"`
 	Error                *OpenAIError      `json:"error,omitempty"`
-	ID                   string            `json:"id,omitempty"`
+	ID                   string            `json:"id,omitempty,case:strict"`
 	IncompleteDetail     *IncompleteDetail `json:"incomplete_details,omitempty"`
 	Instructions         any               `json:"instructions,omitempty"`
 	MaxOutputTokens      int               `json:"max_output_tokens,omitempty"`
@@ -932,6 +932,31 @@ func (r *OpenAIResponsesResponses) SetProviderRawJSON(raw []byte) {
 		return
 	}
 	r.rawProviderJSON = append(r.rawProviderJSON[:0], raw...)
+}
+
+// ResponsesEventID 按原值核对两个身份位置。缺失允许沿用已绑定的响应，
+// 无法解码或互相矛盾的字段不能授权计费。
+func ResponsesEventID(top, nested json.RawMessage) (string, bool) {
+	var id string
+	for _, raw := range []json.RawMessage{top, nested} {
+		if len(raw) == 0 {
+			continue
+		}
+		var value string
+		if json.Unmarshal(raw, &value) != nil || value == "" || id != "" && value != id {
+			return "", false
+		}
+		id = value
+	}
+	return id, true
+}
+
+func (r *OpenAIResponsesResponses) EventResponseID(top json.RawMessage) (string, bool) {
+	var nested json.RawMessage
+	if r != nil {
+		nested = r.rawFields["id"]
+	}
+	return ResponsesEventID(top, nested)
 }
 
 // ApplyUsageAttribution 保留前后冲突和无法解析的计价维度，避免回退默认值收费。

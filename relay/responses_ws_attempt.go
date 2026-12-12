@@ -556,12 +556,7 @@ func (a *ResponsesWSSessionActor) reserveAndClaimResponsesWork(attempt *Response
 }
 
 // 资源持久化只限制可见性，不能挡住同一执行在 closure cut 内的合法用量。
-func (a *ResponsesWSSessionActor) ensureProviderResponseDelivery(attempt *ResponsesWSTurnAttempt, event ResponsesWSEventProviderDownstream) bool {
-	if attempt == nil {
-		return true
-	}
-	responseID := responsesWSProviderDownstreamResponseID(event)
-
+func (a *ResponsesWSSessionActor) ensureProviderResponseDelivery(attempt *ResponsesWSTurnAttempt, responseID string) bool {
 	if attempt.OwnerPersistenceError != nil && a.closing.reducingCut {
 		return false
 	}
