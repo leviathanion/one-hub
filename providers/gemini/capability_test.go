@@ -19,6 +19,7 @@ func TestGeminiFactoryAssessmentMatchesNativeConverterBoundaries(t *testing.T) {
 		request *types.ChatCompletionRequest
 		param   string
 	}{
+		{name: "multiple choices", model: "gemini-3", request: &types.ChatCompletionRequest{N: new(2)}, param: "n"},
 		{name: "service tier", model: "gemini-3", request: &types.ChatCompletionRequest{ServiceTier: "flex"}, param: "service_tier"},
 		{name: "tts model", model: "gemini-3-tts", request: &types.ChatCompletionRequest{}, param: "audio"},
 		{name: "grounding function", model: "gemini-3", request: &types.ChatCompletionRequest{Tools: []*types.ChatCompletionTool{{Type: types.ToolChoiceTypeFunction, Function: types.ChatCompletionFunction{Name: "googleSearch"}}}}, param: "tools"},

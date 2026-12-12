@@ -1,20 +1,21 @@
 package gemini
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"one-api/common"
 	"one-api/common/config"
 	"one-api/common/requester"
+	"one-api/common/responses"
 	"one-api/common/utils"
 	"one-api/providers/base"
 	"one-api/types"
 	"strings"
 )
 
-const (
-	GeminiVisionMaxImageNum = 16
-)
+const GeminiVisionMaxImageNum = 16
 
 type GeminiStreamHandler struct {
 	Usage                *types.Usage
@@ -22,7 +23,11 @@ type GeminiStreamHandler struct {
 	RequireCachedContent bool
 	RequireInputImage    bool
 
-	key string
+	key      string
+	framer   *requester.SSEEventFramer
+	state    chatCandidateState
+	started  bool
+	finished bool
 }
 
 type OpenAIStreamHandler struct {
@@ -91,7 +96,7 @@ func (p *GeminiProvider) CreateChatCompletionStream(request *types.ChatCompletio
 		key: channel.Key,
 	}
 
-	return requester.RequestStream(streamRequester, resp, chatHandler.HandlerStream)
+	return requester.RequestNoTrimStreamWithOptions(streamRequester, resp, chatHandler.HandlerStream, chatHandler.StreamOptions())
 }
 
 func (p *GeminiProvider) getChatRequest(request *GeminiChatRequest) (*http.Request, *types.OpenAIErrorWithStatusCode) {
@@ -371,102 +376,159 @@ func ConvertToChatOpenai(provider base.ProviderInterface, response *GeminiChatRe
 	*usage = ConvertOpenAIUsage(response.UsageMetadata, firstNonEmpty(response.ModelVersion, response.Model))
 	openaiResponse.Usage = usage
 
-	if len(response.Candidates) == 0 {
+	var key string
+	if channel := provider.GetChannel(); channel != nil {
+		key = channel.Key
+	}
+	candidates, apiErr := response.chatCandidates(key)
+	if apiErr != nil {
+		return nil, apiErr
+	}
+	if len(candidates) == 0 {
 		errWithCode = common.StringErrorWrapper("no candidates", "no_candidates", http.StatusInternalServerError)
-		return
+		errWithCode.UpstreamAccepted = true
+		return nil, errWithCode
 	}
-
-	for _, candidate := range response.Candidates {
-		openaiResponse.Choices = append(openaiResponse.Choices, candidate.ToOpenAIChoice(request))
+	for _, candidate := range candidates {
+		choice, err := candidate.toOpenAIChoice(request)
+		if err != nil {
+			return nil, chatConversionError(err)
+		}
+		openaiResponse.Choices = append(openaiResponse.Choices, choice)
 	}
-
-	return
+	return openaiResponse, nil
 }
 
-// 转换为OpenAI聊天流式请求体
+func chatConversionError(err error) *types.OpenAIErrorWithStatusCode {
+	apiErr := common.ErrorWrapperLocal(err, "invalid_provider_response", http.StatusBadGateway)
+	apiErr.UpstreamAccepted = true
+	return apiErr
+}
+
+func (r *GeminiChatResponse) chatCandidates(key string) ([]GeminiChatCandidate, *types.OpenAIErrorWithStatusCode) {
+	if r.ErrorInfo != nil {
+		apiErr := errorHandle(&r.GeminiErrorResponse, key)
+		if apiErr == nil {
+			return nil, chatConversionError(errors.New("Gemini returned an incomplete error"))
+		}
+		return nil, &types.OpenAIErrorWithStatusCode{OpenAIError: *apiErr, StatusCode: http.StatusBadGateway, UpstreamAccepted: true}
+	}
+	if len(r.Candidates) == 0 && r.PromptFeedback.blocked() {
+		blocked := "SAFETY"
+		return []GeminiChatCandidate{{FinishReason: &blocked}}, nil
+	}
+	return r.Candidates, nil
+}
+
+// 终态仅用于判定物理 EOF，不提前关闭流，以便采集尾部用量。
+func (h *GeminiStreamHandler) StreamOptions() requester.StreamReadOptions {
+	return requester.StreamReadOptions{
+		SSELines:                true,
+		RequireProtocolTerminal: true,
+		ProtocolTerminalPredicate: func() bool {
+			// EOF 时心跳注释无需空行收尾，任何未完成的字段仍视为截断。
+			return h.finished && requester.SSECommentsOnly(h.framer.TakePending())
+		},
+	}
+}
+
 func (h *GeminiStreamHandler) HandlerStream(rawLine *[]byte, dataChan chan string, errChan chan error) {
-	// 如果rawLine 前缀不为data:，则直接返回
-	if !strings.HasPrefix(string(*rawLine), "data: ") {
-		*rawLine = nil
-		return
+	if h.framer == nil {
+		*rawLine = bytes.TrimPrefix(*rawLine, []byte(requester.SSEUTF8BOM))
+		h.framer = requester.NewSSEEventFramer(16 << 20)
 	}
-
-	// 去除前缀
-	*rawLine = (*rawLine)[6:]
-
-	var geminiResponse GeminiChatResponse
-	err := json.Unmarshal(*rawLine, &geminiResponse)
+	event, complete, err := h.framer.PushLine(*rawLine)
+	*rawLine = nil
 	if err != nil {
-		errChan <- common.ErrorToOpenAIError(err)
+		*rawLine = requester.StreamClosed
+		errChan <- err
 		return
 	}
-
-	aiError := errorHandle(&geminiResponse.GeminiErrorResponse, h.key)
-	if aiError != nil {
-		errChan <- aiError
+	if !complete {
 		return
 	}
-
-	h.convertToOpenaiStream(&geminiResponse, dataChan)
+	payload, ok := responses.SSEDataPayload(string(event))
+	if !ok || payload == "" {
+		return
+	}
+	var response GeminiChatResponse
+	if err := json.Unmarshal([]byte(payload), &response); err != nil {
+		*rawLine = requester.StreamClosed
+		errChan <- chatConversionError(err)
+		return
+	}
+	// 先记录当前事件的用量；本地转换失败须立即交付错误，不等待可能不存在的尾帧。
+	if response.UsageMetadata != nil {
+		usage := ConvertOpenAIUsage(response.UsageMetadata, firstNonEmpty(response.ModelVersion, response.Model))
+		usage.MergeProviderAttribution(h.Usage.ResponseModel, h.Usage.ServiceTier)
+		applyGeminiUsageRequirements(&usage, h.RequireCachedContent, h.RequireInputImage)
+		*h.Usage = usage
+	}
+	if err := h.convertToOpenaiStream(&response, dataChan); err != nil {
+		*rawLine = requester.StreamClosed
+		errChan <- err
+	}
 }
 
-func (h *GeminiStreamHandler) convertToOpenaiStream(geminiResponse *GeminiChatResponse, dataChan chan string) {
+func (h *GeminiStreamHandler) convertToOpenaiStream(response *GeminiChatResponse, dataChan chan string) *types.OpenAIErrorWithStatusCode {
+	candidates, apiErr := response.chatCandidates(h.key)
+	if apiErr != nil || len(candidates) == 0 || h.finished {
+		return apiErr
+	}
 	streamResponse := types.ChatCompletionStreamResponse{
-		ID:      geminiResponse.ResponseId,
+		ID:      response.ResponseId,
 		Object:  "chat.completion.chunk",
 		Created: utils.GetTimestamp(),
 		Model:   h.Request.Model,
-		// Choices: choices,
 	}
-
-	choices := make([]types.ChatCompletionStreamChoice, 0, len(geminiResponse.Candidates))
-
-	isStop := false
-	for _, candidate := range geminiResponse.Candidates {
-		if candidate.FinishReason != nil && *candidate.FinishReason == "STOP" {
-			isStop = true
-			candidate.FinishReason = nil
+	send := func(choice types.ChatCompletionStreamChoice) error {
+		// 无输出时，终帧也是客户端识别消息角色的首帧。
+		if !h.started || choice.FinishReason == nil {
+			choice.Delta.Role = types.ChatMessageRoleAssistant
 		}
-		choices = append(choices, candidate.ToOpenAIStreamChoice(h.Request))
-	}
-
-	if len(choices) > 0 && (choices[0].Delta.ToolCalls != nil || choices[0].Delta.FunctionCall != nil) {
-		choices := choices[0].ConvertOpenaiStream()
-		for _, choice := range choices {
-			chatCompletionCopy := streamResponse
-			chatCompletionCopy.Choices = []types.ChatCompletionStreamChoice{choice}
-			responseBody, _ := json.Marshal(chatCompletionCopy)
-			dataChan <- string(responseBody)
+		streamResponse.Choices = []types.ChatCompletionStreamChoice{choice}
+		body, err := json.Marshal(streamResponse)
+		if err != nil {
+			return err
 		}
-	} else {
-		streamResponse.Choices = choices
-		responseBody, _ := json.Marshal(streamResponse)
-		dataChan <- string(responseBody)
+		dataChan <- string(body)
+		h.started = true
+		return nil
 	}
-
-	if isStop {
-		streamResponse.Choices = []types.ChatCompletionStreamChoice{
-			{
-				FinishReason: types.FinishReasonStop,
-				Delta: types.ChatCompletionStreamChoiceDelta{
-					Role: types.ChatMessageRoleAssistant,
-				},
-			},
+	// Chat 准入只支持 n=1，原生 Gemini 流另行处理多候选。
+	candidate := candidates[0]
+	index := int(candidate.Index)
+	reason, err := h.state.project(candidate, h.Request, func(delta types.ChatCompletionStreamChoiceDelta) error {
+		for _, part := range chatStreamParts(index, delta) {
+			if err := send(part); err != nil {
+				return err
+			}
 		}
-		responseBody, _ := json.Marshal(streamResponse)
-		dataChan <- string(responseBody)
+		return nil
+	})
+	if err != nil {
+		return chatConversionError(err)
 	}
-
-	// 和ExecutableCode的tokens共用，所以跳过
-	if geminiResponse.UsageMetadata == nil {
-		return
+	if reason != "" {
+		if err := send(types.ChatCompletionStreamChoice{Index: index, FinishReason: reason}); err != nil {
+			return chatConversionError(err)
+		}
+		h.finished = true
 	}
+	return nil
+}
 
-	usage := ConvertOpenAIUsage(geminiResponse.UsageMetadata, firstNonEmpty(geminiResponse.ModelVersion, geminiResponse.Model))
-
-	usage.MergeProviderAttribution(h.Usage.ResponseModel, h.Usage.ServiceTier)
-	applyGeminiUsageRequirements(&usage, h.RequireCachedContent, h.RequireInputImage)
-	*h.Usage = usage
+// 每次只拆一个调用的身份和参数；终态由候选的 finishReason 单独驱动。
+func chatStreamParts(index int, delta types.ChatCompletionStreamChoiceDelta) []types.ChatCompletionStreamChoice {
+	choice := types.ChatCompletionStreamChoice{Index: index, Delta: delta}
+	if delta.FunctionCall != nil {
+		return delta.FunctionCall.Split(&choice, types.FinishReasonFunctionCall, 0)
+	}
+	if len(delta.ToolCalls) > 0 {
+		tool := delta.ToolCalls[0]
+		return tool.Function.Split(&choice, types.FinishReasonToolCalls, tool.Index)
+	}
+	return []types.ChatCompletionStreamChoice{choice}
 }
 
 // func adjustTokenCounts(modelName string, usage *GeminiUsageMetadata) {

@@ -34,7 +34,11 @@ func (p *VertexAIProvider) CreateChatCompletionStream(request *types.ChatComplet
 		return nil, errWithCode
 	}
 
-	return requester.RequestStream(streamRequester, response, p.Category.ResponseChatCompleteStrem(p, request))
+	handler, options := p.Category.ResponseChatCompleteStrem(p, request)
+	if options.SSELines {
+		return requester.RequestNoTrimStreamWithOptions(streamRequester, response, handler, options)
+	}
+	return requester.RequestStreamWithOptions(streamRequester, response, handler, options)
 }
 
 func (p *VertexAIProvider) Send(request *types.ChatCompletionRequest) (*http.Response, *types.OpenAIErrorWithStatusCode) {
