@@ -69,6 +69,11 @@ func (m PriceRateMultiplier) For(key string, prompt bool) float64 {
 	if value, ok := m.Extra[key]; key != "" && ok {
 		return value
 	}
+	if key == config.UsageExtraTTL30mTokens || key == config.UsageExtraTTL12hTokens {
+		if value, ok := m.Extra[config.UsageExtraCacheWrite]; ok {
+			return value
+		}
+	}
 	if prompt && m.Input != nil {
 		return *m.Input
 	}
@@ -514,7 +519,7 @@ func (r PriceRateRules) Evaluate(f PriceRuleFacts) PriceRuleResult {
 			result.Matches = append(result.Matches, PriceRuleMatch{Kind: group.name, ID: matched.ID, When: matched.When, InputMultiplier: chosen.For("", true), OutputMultiplier: chosen.For("", false), ExtraMultipliers: extra})
 		}
 	}
-	if !slices.Contains([]string{"default", "flex", "fast", "priority"}, f.ServiceTier) {
+	if !slices.Contains([]string{"default", "flex", "fast", "priority", "ultrafast"}, f.ServiceTier) {
 		result.Diagnostics = append(result.Diagnostics, "billing_tier_unknown")
 	}
 	if f.Speed != "" && f.Speed != "fast" && f.Speed != "standard" {

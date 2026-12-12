@@ -1,9 +1,11 @@
 package config
 
 const (
-	UsageExtraCache                    = "cached_tokens"               // OpenAI/兼容协议 cached_tokens 证据
-	UsageExtraCacheReadInputTokens     = "cache_read_input_tokens"     // Claude cache_read_input_tokens 证据
-	UsageExtraCacheWrite               = "cache_write_tokens"          // OpenAI cache_write_tokens 证据
+	UsageExtraCache                    = "cached_tokens"           // OpenAI/兼容协议 cached_tokens 证据
+	UsageExtraCacheReadInputTokens     = "cache_read_input_tokens" // Claude cache_read_input_tokens 证据
+	UsageExtraCacheWrite               = "cache_write_tokens"      // OpenAI cache_write_tokens 证据
+	UsageExtraTTL30mTokens             = "ttl_30m_tokens"
+	UsageExtraTTL12hTokens             = "ttl_12h_tokens"
 	UsageExtraCacheCreationInputTokens = "cache_creation_input_tokens" // Claude cache_creation_input_tokens 总额
 	UsageExtraEphemeral5mInputTokens   = "ephemeral_5m_input_tokens"   // Claude cache_creation.ephemeral_5m_input_tokens
 	UsageExtraEphemeral1hInputTokens   = "ephemeral_1h_input_tokens"   // Claude cache_creation.ephemeral_1h_input_tokens

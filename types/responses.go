@@ -1476,7 +1476,7 @@ type ResponsesUsage struct {
 	OutputTokens         int                                `json:"output_tokens"`
 	TotalTokens          int                                `json:"total_tokens"`
 	OutputTokensDetails  *ResponsesUsageOutputTokensDetails `json:"output_tokens_details"`
-	InputTokensDetails   *ResponsesUsageInputTokensDetails  `json:"input_tokens_details"`
+	InputTokensDetails   *ResponsesUsageInputTokensDetails  `json:"input_tokens_details,case:strict"`
 	ProviderReported     bool                               `json:"-"`
 	ProviderTokenFields  map[string]bool                    `json:"-"`
 	providerWireObserved bool                               `json:"-"`
@@ -1521,31 +1521,12 @@ type ResponsesUsageOutputTokensDetails struct {
 }
 
 type ResponsesUsageInputTokensDetails struct {
-	AudioTokens      int `json:"audio_tokens,omitempty"`
-	CachedTokens     int `json:"cached_tokens"`
-	CacheWriteTokens int `json:"cache_write_tokens,omitempty"`
-	TextTokens       int `json:"text_tokens,omitempty"`
-	ImageTokens      int `json:"image_tokens,omitempty"`
-}
-
-// MarshalJSON keeps provider-specific cache evidence internal while preserving
-// the cache fields defined by the public Responses wire. Exact-wire relays
-// preserve provider JSON before this typed representation is involved.
-func (d ResponsesUsageInputTokensDetails) MarshalJSON() ([]byte, error) {
-	type responsesUsageInputTokensDetailsWire struct {
-		AudioTokens      int `json:"audio_tokens,omitempty"`
-		CachedTokens     int `json:"cached_tokens"`
-		CacheWriteTokens int `json:"cache_write_tokens,omitempty"`
-		TextTokens       int `json:"text_tokens,omitempty"`
-		ImageTokens      int `json:"image_tokens,omitempty"`
-	}
-	return json.Marshal(responsesUsageInputTokensDetailsWire{
-		AudioTokens:      d.AudioTokens,
-		CachedTokens:     d.CachedTokens,
-		CacheWriteTokens: d.CacheWriteTokens,
-		TextTokens:       d.TextTokens,
-		ImageTokens:      d.ImageTokens,
-	})
+	CacheWriteTokensDetails json.RawMessage `json:"cache_write_tokens_details,omitempty,case:strict"`
+	AudioTokens             int             `json:"audio_tokens,omitempty"`
+	CachedTokens            int             `json:"cached_tokens"`
+	CacheWriteTokens        int             `json:"cache_write_tokens,omitempty,case:strict"`
+	TextTokens              int             `json:"text_tokens,omitempty"`
+	ImageTokens             int             `json:"image_tokens,omitempty"`
 }
 
 func GetResponsesExtraBilling(response *OpenAIResponsesResponses) map[string]ExtraBilling {
@@ -1815,7 +1796,7 @@ func (u *ResponsesUsage) ToOpenAIUsage() *Usage {
 	if u.InputTokensDetails != nil {
 		usage.PromptTokensDetails.AudioTokens = u.InputTokensDetails.AudioTokens
 		usage.PromptTokensDetails.CachedTokens = u.InputTokensDetails.CachedTokens
-		usage.PromptTokensDetails.CacheWriteTokens = u.InputTokensDetails.CacheWriteTokens
+		u.applyCacheWriteEvidence(usage)
 		usage.PromptTokensDetails.TextTokens = u.InputTokensDetails.TextTokens
 		usage.PromptTokensDetails.ImageTokens = u.InputTokensDetails.ImageTokens
 	}

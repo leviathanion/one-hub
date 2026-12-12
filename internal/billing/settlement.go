@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"one-api/common/config"
 	"one-api/common/logger"
 	"one-api/model"
@@ -28,6 +29,43 @@ type UsageSummary struct {
 	ExtraTokens             map[string]int                `json:"extra_tokens,omitempty"`
 	ExtraUsageUnits         map[string]float64            `json:"extra_usage_units,omitempty"`
 	ExtraBilling            map[string]types.ExtraBilling `json:"extra_billing,omitempty"`
+}
+
+var cacheWriteKeys = [...]string{
+	config.UsageExtraCacheWrite, config.UsageExtraTTL30mTokens, config.UsageExtraTTL12hTokens,
+	config.UsageExtraCacheCreationInputTokens, config.UsageExtraEphemeral5mInputTokens, config.UsageExtraEphemeral1hInputTokens,
+}
+
+func addTokens(total, count int) int {
+	if count <= 0 {
+		return total
+	}
+	if total > math.MaxInt-count {
+		return math.MaxInt
+	}
+	return total + count
+}
+
+// AddTaskUsage 仅累计任务日志需要的字段，逐项证据超过存储上限时仍可生成汇总。
+func (s *UsageSummary) AddTaskUsage(usage *types.Usage) {
+	if s == nil || usage == nil {
+		return
+	}
+	s.PromptTokens = addTokens(s.PromptTokens, usage.PromptTokens)
+	s.CompletionTokens = addTokens(s.CompletionTokens, usage.CompletionTokens)
+	s.TotalTokens = addTokens(s.TotalTokens, usage.TotalTokens)
+	if s.ExtraTokens == nil {
+		s.ExtraTokens = make(map[string]int)
+	}
+	extra := usage.GetExtraTokens()
+	add := func(key string) {
+		s.ExtraTokens[key] = addTokens(s.ExtraTokens[key], extra[key])
+	}
+	add(config.UsageExtraCache)
+	add(config.UsageExtraCacheReadInputTokens)
+	for _, key := range cacheWriteKeys {
+		add(key)
+	}
 }
 
 func NewUsageSummary(usage *types.Usage) UsageSummary {
@@ -181,12 +219,11 @@ func runSettlementProjection(ctx context.Context, cmd SettlementCommand, opts Se
 	extraTokens := usage.GetExtraTokens()
 	cacheTokens := extraTokens[config.UsageExtraCache]
 	cacheReadTokens := extraTokens[config.UsageExtraCacheReadInputTokens]
-	// Pricing keeps provider evidence keys distinct, while the consume-log schema
-	// exposes a single cache-write total. Project both evidence fields into it.
-	cacheWriteTokens := extraTokens[config.UsageExtraCacheWrite] +
-		extraTokens[config.UsageExtraCacheCreationInputTokens] +
-		extraTokens[config.UsageExtraEphemeral5mInputTokens] +
-		extraTokens[config.UsageExtraEphemeral1hInputTokens]
+	// 各分项独立累计后，写入日志的总量仍须避免整数溢出。
+	cacheWriteTokens := 0
+	for _, key := range cacheWriteKeys {
+		cacheWriteTokens = addTokens(cacheWriteTokens, extraTokens[key])
+	}
 
 	model.RecordConsumeLog(
 		ctx,

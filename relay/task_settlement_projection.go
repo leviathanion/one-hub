@@ -5,11 +5,9 @@ import (
 	"encoding/json"
 	"math"
 
-	"one-api/common/config"
 	"one-api/common/logger"
 	"one-api/internal/billing"
 	"one-api/model"
-	"one-api/types"
 )
 
 // ProjectAsyncTaskSettlement is authorized by the task transaction's first
@@ -37,7 +35,7 @@ func ProjectAsyncTaskSettlement(parent context.Context, task *model.Task, result
 			summary = *data.LogUsage
 		} else {
 			for _, evidence := range data.Evidence {
-				accumulateTaskLogUsage(&summary, evidence.restore())
+				summary.AddTaskUsage(evidence.restore())
 			}
 		}
 		for _, item := range data.Items {
@@ -78,32 +76,5 @@ func ProjectAsyncTaskSettlement(parent context.Context, task *model.Task, result
 	opts := &billing.SettlementOptions{Projection: billing.SettlementProjection{TokenName: token.Name, Content: "async task: " + task.Platform, RequestTime: requestTime, Metadata: metadata}}
 	if err := billing.ProjectSettlement(ctx, cmd, opts); err != nil {
 		logger.LogError(ctx, "async task settlement projection failed: "+err.Error())
-	}
-}
-
-// The consume-log schema has one aggregate token/cache row per task. Keep that
-// fixed-size summary even if per-item billing evidence exceeds its own budget.
-func accumulateTaskLogUsage(total *billing.UsageSummary, usage *types.Usage) {
-	if total == nil || usage == nil {
-		return
-	}
-	add := func(a, b int) int {
-		if b <= 0 {
-			return a
-		}
-		if a > math.MaxInt-b {
-			return math.MaxInt
-		}
-		return a + b
-	}
-	total.PromptTokens = add(total.PromptTokens, usage.PromptTokens)
-	total.CompletionTokens = add(total.CompletionTokens, usage.CompletionTokens)
-	total.TotalTokens = add(total.TotalTokens, usage.TotalTokens)
-	if total.ExtraTokens == nil {
-		total.ExtraTokens = make(map[string]int)
-	}
-	extra := usage.GetExtraTokens()
-	for _, key := range []string{config.UsageExtraCache, config.UsageExtraCacheReadInputTokens, config.UsageExtraCacheWrite, config.UsageExtraCacheCreationInputTokens, config.UsageExtraEphemeral5mInputTokens, config.UsageExtraEphemeral1hInputTokens} {
-		total.ExtraTokens[key] = add(total.ExtraTokens[key], extra[key])
 	}
 }

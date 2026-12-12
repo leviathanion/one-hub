@@ -193,6 +193,7 @@ func (a *codexTurnUsageAccumulator) ResolveUsage(response *types.OpenAIResponses
 	response.Usage = usageSource
 	resolved := usageSource.ToOpenAIUsage()
 	response.ApplyUsageAttribution(resolved)
+	resolved.MergeProviderAttribution(a.toolUsage.ResponseModel, a.toolUsage.ServiceTier)
 	resolved.AttributionConflict = resolved.AttributionConflict || a.toolUsage.AttributionConflict
 	resolved.ExtraBilling = cloneCodexExtraBilling(a.toolUsage.ExtraBilling)
 	for key, billing := range resolved.ExtraBilling {
@@ -213,6 +214,8 @@ func (a *codexTurnUsageAccumulator) ResolveUsageEvent(response *types.OpenAIResp
 		OutputTokens:          resolved.CompletionTokens,
 		TotalTokens:           resolved.TotalTokens,
 		InputTokenDetails:     resolved.PromptTokensDetails,
+		ExtraTokens:           resolved.ExtraTokens,
+		ProviderTokenConflict: resolved.ProviderTokenConflict,
 		OutputTokenDetails:    resolved.CompletionTokensDetails,
 		ResponseModel:         resolved.ResponseModel,
 		ServiceTier:           resolved.ServiceTier,

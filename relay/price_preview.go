@@ -50,8 +50,27 @@ func PreviewPriceRules(c *gin.Context) {
 			common.APIRespondWithError(c, http.StatusBadRequest, errors.New("invalid preview extra token quantity"))
 			return
 		}
+		// 未填写的试算分项由表单提交为 0，不能掩盖详情中的总写入。
+		if value == 0 && (key == config.UsageExtraTTL30mTokens || key == config.UsageExtraTTL12hTokens) {
+			continue
+		}
 		usage.SetExtraTokens(key, value)
 		usage.ProviderTokenFields[key] = true
+	}
+	// 试算接受总写入或 TTL 数量，不能把同一批输入作为两份用量。
+	extra := usage.GetExtraTokens()
+	short, long := extra[config.UsageExtraTTL30mTokens], extra[config.UsageExtraTTL12hTokens]
+	writes := extra[config.UsageExtraCacheWrite]
+	if short > 0 || long > 0 {
+		if writes > 0 || usage.PromptTokensDetails.CacheWriteTokens > 0 {
+			common.APIRespondWithError(c, http.StatusBadRequest, errors.New("choose either cache_write_tokens or TTL buckets"))
+			return
+		}
+		writes = short + long
+	}
+	if writes > usage.PromptTokens-extra[config.UsageExtraCache] {
+		common.APIRespondWithError(c, http.StatusBadRequest, errors.New("cache reads and writes exceed prompt_tokens"))
+		return
 	}
 	// 仅在模拟路径标记数量；返回结果不能进入真实 Attempt 或授权余额操作。
 	usage.MarkProviderReported()
