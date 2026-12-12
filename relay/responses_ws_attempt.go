@@ -292,51 +292,38 @@ func (a *ResponsesWSTurnAttempt) MarkProviderTerminalEvidence(classified respons
 	if a == nil {
 		return
 	}
-	if classified.Response != nil && classified.Response.Usage != nil {
-		classified.Response.Usage.MarkProviderReported()
-	}
-	terminalUsage := responsesWSTerminalUsageSnapshot(classified.Response, &a.imageGenerationTracker)
-	if terminalUsage != nil && a.Usage != nil {
-		terminalUsage.ExtraBilling = mergeExtraBillingMapsMax(terminalUsage.ExtraBilling, a.Usage.ExtraBilling)
-		if len(a.Usage.ProviderExtraBilling) > 0 {
-			if terminalUsage.ProviderExtraBilling == nil {
-				terminalUsage.ProviderExtraBilling = make(map[string]bool, len(a.Usage.ProviderExtraBilling))
-			}
-			for key, present := range a.Usage.ProviderExtraBilling {
-				if present {
-					terminalUsage.ProviderExtraBilling[key] = true
-				}
-			}
-		}
-		mergeResponsesWSIndependentUsageUnits(terminalUsage, a.Usage.ExtraUsageUnits, a.Usage.ProviderIndependentUsageUnits)
-		if a.Usage.ProviderOperationUnits != nil {
-			terminalUsage.ProviderOperationUnits = new(int)
-			*terminalUsage.ProviderOperationUnits = *a.Usage.ProviderOperationUnits
-		}
-		terminalUsage.AttributionConflict = terminalUsage.AttributionConflict || a.Usage.AttributionConflict
-		terminalUsage.ProviderTokenConflict = terminalUsage.ProviderTokenConflict || a.Usage.ProviderTokenConflict
-		terminalUsage.MergeProviderAttribution(a.Usage.ResponseModel, a.Usage.ServiceTier)
-		terminalUsage.MergeProviderSpeed(a.Usage.Speed, a.Usage.SpeedConflict)
-		terminalUsage.MergeBillingDiagnostics(a.Usage.BillingDiagnostics)
+	if a.Usage == nil {
+		a.Usage = &types.Usage{}
 	}
 	responseID := ""
 	if classified.Response != nil {
 		responseID = classified.Response.ID
 	}
 	a.MarkProviderAccepted("terminal:"+classified.EventType, responseID)
-	a.TerminalUsage = terminalUsage
+	a.TerminalUsage = mergeResponsesWSTerminalResponse(a.Usage, classified.Response, &a.imageGenerationTracker)
 	a.TerminalObserved = true
 }
 
-func (a *ResponsesWSTurnAttempt) ObserveResponsesStreamPayload(payload []byte) error {
-	if a == nil {
+func (a *ResponsesWSTurnAttempt) ObserveResponsesStreamPayload(payload []byte, classified responsesws.ResponsesTerminalResult) error {
+	if a == nil || classified.Malformed {
 		return nil
 	}
-	event, ok := commonresponses.ParseStreamUsageEvent(payload)
-	if !ok {
-		return nil
+	event := commonresponses.StreamUsageEvent{Type: classified.EventType, Response: classified.Response}
+	if !commonresponses.IsTerminalEventType(event.Type) {
+		// 中间帧可以提供归属与工具声明，不能授权终态用量。
+		event.Response.ApplyUsageAttribution(a.Usage)
+		if commonresponses.IsResponseLifecycleEvent(event.Type) {
+			if a.Usage != nil {
+				a.Usage.ResponsesSearch.Observe(event.Response, false)
+			}
+		} else {
+			var ok bool
+			event, ok = commonresponses.ParseStreamUsageEvent(payload)
+			if !ok {
+				return nil
+			}
+		}
 	}
-	event.Response.ApplyUsageAttribution(a.Usage)
 	return commonresponses.ObserveBillingFailure(a.Usage, types.APIToolTypeImageGeneration, a.imageGenerationTracker.ObserveUsageEvent(event))
 }
 

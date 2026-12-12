@@ -367,12 +367,9 @@ func (a *ResponsesWSSessionActor) observeParallelDownstream(event ResponsesWSEve
 	}
 	if attempt != nil {
 		attempt.MarkFirstProviderResponse(event.ReceivedAt)
-		_ = attempt.ObserveResponsesStreamPayload(payload) // component diagnostics do not govern raw delivery
+		_ = attempt.ObserveResponsesStreamPayload(payload, classified) // component diagnostics do not govern raw delivery
 		if responsesWSProviderResponseIDsAgree(id, event.ResponseID) && (event.Usage == nil || responsesWSProviderResponseIDsAgree(id, event.Usage.ResponseID)) {
 			mergeResponsesWSAttachedFrameUsage(attempt.Usage, classified, event.Usage)
-		}
-		if classified.Response != nil {
-			mergeResponsesWSTerminalResponse(attempt.Usage, classified.Response, &attempt.imageGenerationTracker)
 		}
 		if terminal && !classified.Malformed {
 			attempt.MarkCompleted(event.ReceivedAt)
