@@ -792,6 +792,10 @@ HTTP Responses 与 WebSocket 是独立入口。WebSocket 请求必须连接真�
 
 需要在选路前生成稳定缓存提示时，使用全局 `CodexRoutingHintSetting`，或由客户端显式发送 `prompt_cache_key`。
 
+## 查看其他限额
+
+管理员在渠道的「Codex 用量详情」中可以查看账号受限原因，以及上游报告的其他功能限额（最多 16 项）。每项按自己的主、次窗口展示；没有依据时显示待确认或 `--`。这些独立限额不参与主账号可用性判断，也不会自动切换渠道或消费重置卡。
+
 ## Responses 使用注意事项
 
 ### `/v1/responses/compact`

@@ -37,6 +37,14 @@ import {
   resolveCodexUsageRatio
 } from './codexUsage';
 
+const limitReasonKeys = new Map([
+  ['rate_limit_reached', 'channel_row.codexRateLimitReached'],
+  ['workspace_owner_credits_depleted', 'channel_row.codexOwnerCreditsDepleted'],
+  ['workspace_member_credits_depleted', 'channel_row.codexMemberCreditsDepleted'],
+  ['workspace_owner_usage_limit_reached', 'channel_row.codexOwnerUsageLimitReached'],
+  ['workspace_member_usage_limit_reached', 'channel_row.codexMemberUsageLimitReached']
+]);
+
 function usageStatusMeta(t, snapshot) {
   if (snapshot?.allowed === true && snapshot?.limit_reached !== true) {
     return { label: t('channel_row.codexAvailable'), color: 'success' };
@@ -79,6 +87,8 @@ function UsageWindowCard({ t, title, windowData, nowSeconds }) {
         </Typography>
         <Typography variant="h4">{formatCodexWindowSummary(windowData)}</Typography>
         <LinearProgress
+          aria-label={title}
+          aria-valuetext={ratioLabel}
           variant="determinate"
           value={progressValue}
           sx={{
@@ -108,12 +118,53 @@ function UsageWindowCard({ t, title, windowData, nowSeconds }) {
   );
 }
 
+function usageWindowTitle(t, windowData) {
+  if (windowData.window_key === 'five_hour') return t('channel_row.codex5hWindow');
+  if (windowData.window_key === 'weekly') return t('channel_row.codexWeeklyWindow');
+  return t(windowData.label === 'Secondary' ? 'channel_row.codexSecondaryWindow' : 'channel_row.codexPrimaryWindow');
+}
+
+function AdditionalRateLimit({ t, limit, nowSeconds }) {
+  const status = usageStatusMeta(t, limit);
+  const { limit_name: name, metered_feature: feature, windows } = limit;
+  return (
+    <Stack spacing={1} sx={{ overflowWrap: 'anywhere' }}>
+      <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
+        <Typography component="h4" variant="subtitle1">
+          {name || feature}
+        </Typography>
+        <Chip label={status.label} size="small" color={status.color} />
+        {feature && name && feature !== name ? (
+          <Typography variant="body2" color="text.secondary">
+            {t('channel_row.codexMeteredFeature')}: {feature}
+          </Typography>
+        ) : null}
+      </Stack>
+      {windows?.length > 0 ? (
+        <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { md: 'repeat(2, minmax(0, 1fr))' } }}>
+          {windows.map((windowData) => (
+            <UsageWindowCard
+              key={windowData.label}
+              t={t}
+              title={usageWindowTitle(t, windowData)}
+              windowData={windowData}
+              nowSeconds={nowSeconds}
+            />
+          ))}
+        </Box>
+      ) : null}
+    </Stack>
+  );
+}
+
 export default function CodexUsageDialog({ open, record, snapshot, loading, errorText, onRefresh, onClose }) {
   const { t } = useTranslation();
   const [nowSeconds, setNowSeconds] = useState(() => Math.floor(Date.now() / 1000));
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
   const [resetting, setResetting] = useState(false);
   const statusMeta = usageStatusMeta(t, snapshot);
+  const reason = snapshot?.rate_limit_reached_type;
+  const reasonKey = limitReasonKeys.get(reason);
   const fiveHourWindow = getCodexUsageWindow(snapshot, 'five_hour');
   const weeklyWindow = getCodexUsageWindow(snapshot, 'weekly');
   const rawPayload = snapshot?.raw == null ? '' : typeof snapshot.raw === 'string' ? snapshot.raw : JSON.stringify(snapshot.raw, null, 2);
@@ -211,6 +262,12 @@ export default function CodexUsageDialog({ open, record, snapshot, loading, erro
                 </Stack>
               </Stack>
 
+              {reason ? (
+                <Typography variant="body2" sx={{ mt: 1, overflowWrap: 'anywhere' }}>
+                  {t('channel_row.codexLimitReason')}: {reasonKey ? t(reasonKey) : reason}
+                </Typography>
+              ) : null}
+
               <Divider sx={{ my: 2 }} />
 
               <Grid container spacing={2}>
@@ -255,6 +312,17 @@ export default function CodexUsageDialog({ open, record, snapshot, loading, erro
                 <UsageWindowCard t={t} title={t('channel_row.codexWeeklyWindow')} windowData={weeklyWindow} nowSeconds={nowSeconds} />
               </Grid>
             </Grid>
+
+            {snapshot?.additional_rate_limits?.length > 0 ? (
+              <Stack component="section" spacing={2}>
+                <Typography component="h3" variant="h5">
+                  {t('channel_row.codexAdditionalRateLimits')}
+                </Typography>
+                {snapshot.additional_rate_limits.map((limit, index) => (
+                  <AdditionalRateLimit key={`${limit.metered_feature}-${index}`} t={t} limit={limit} nowSeconds={nowSeconds} />
+                ))}
+              </Stack>
+            ) : null}
 
             <Accordion disableGutters>
               <AccordionSummary expandIcon={<Icon icon="solar:alt-arrow-down-bold" />}>
@@ -316,6 +384,12 @@ CodexUsageDialog.propTypes = {
   errorText: PropTypes.string,
   onRefresh: PropTypes.func,
   onClose: PropTypes.func
+};
+
+AdditionalRateLimit.propTypes = {
+  t: PropTypes.func,
+  limit: PropTypes.object,
+  nowSeconds: PropTypes.number
 };
 
 UsageWindowCard.propTypes = {

@@ -1,12 +1,14 @@
 package codex
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -73,6 +75,14 @@ type CodexRateLimitResetCredits struct {
 	AvailableCount int `json:"available_count"`
 }
 
+type CodexAdditionalRateLimit struct {
+	LimitName      string             `json:"limit_name,omitempty"`
+	MeteredFeature string             `json:"metered_feature,omitempty"`
+	Allowed        *bool              `json:"allowed,omitempty"`
+	LimitReached   *bool              `json:"limit_reached,omitempty"`
+	Windows        []CodexUsageWindow `json:"windows,omitempty"`
+}
+
 type CodexUsageSnapshot struct {
 	ChannelID             int                         `json:"channel_id"`
 	Account               *CodexUsageAccount          `json:"account,omitempty"`
@@ -83,6 +93,8 @@ type CodexUsageSnapshot struct {
 	FetchedAt             int64                       `json:"fetched_at"`
 	Windows               []CodexUsageWindow          `json:"windows"`
 	RateLimitResetCredits *CodexRateLimitResetCredits `json:"rate_limit_reset_credits,omitempty"`
+	AdditionalRateLimits  []CodexAdditionalRateLimit  `json:"additional_rate_limits,omitempty"`
+	RateLimitReachedType  string                      `json:"rate_limit_reached_type,omitempty"`
 	Raw                   any                         `json:"raw,omitempty"`
 }
 
@@ -111,6 +123,8 @@ type codexWhamUsageResponse struct {
 	AccountID             any                         `json:"account_id,omitempty"`
 	RateLimit             codexWhamRateLimit          `json:"rate_limit,omitempty"`
 	RateLimitResetCredits *CodexRateLimitResetCredits `json:"rate_limit_reset_credits,omitempty"`
+	AdditionalRateLimits  json.RawMessage             `json:"additional_rate_limits"`
+	RateLimitReachedType  json.RawMessage             `json:"rate_limit_reached_type"`
 }
 
 type codexWhamRateLimit struct {
@@ -242,7 +256,7 @@ func (p *CodexProvider) getUsageSnapshotForGeneration(ctx context.Context, force
 		// This helper warms detail and preview together. Report the attempted preview
 		// write so GetUsagePreview does not write it a second time after a real fetch.
 		previewWriteAttempted = true
-		if cacheErr := cacheSuccessfulUsageSnapshotForGeneration(ctx, p.codexChannel(), cloneCodexUsageSnapshot(snapshot, false), generation); cacheErr != nil {
+		if cacheErr := cacheSuccessfulUsageSnapshotForGeneration(ctx, p.codexChannel(), snapshot, generation); cacheErr != nil {
 			logger.SysError(fmt.Sprintf("[Codex] failed to cache successful usage for channel %d: %v", channel.Id, cacheErr))
 		}
 	}
@@ -280,6 +294,10 @@ func cloneCodexUsageSnapshot(snapshot *CodexUsageSnapshot, includeRaw bool) *Cod
 		cloned.Account = &account
 	}
 	cloned.Windows = append([]CodexUsageWindow(nil), snapshot.Windows...)
+	cloned.AdditionalRateLimits = append([]CodexAdditionalRateLimit(nil), snapshot.AdditionalRateLimits...)
+	for i, limit := range snapshot.AdditionalRateLimits {
+		cloned.AdditionalRateLimits[i].Windows = append([]CodexUsageWindow(nil), limit.Windows...)
+	}
 	if snapshot.RateLimitResetCredits != nil {
 		credits := *snapshot.RateLimitResetCredits
 		cloned.RateLimitResetCredits = &credits
@@ -502,6 +520,13 @@ func readCodexUsageResponseBody(body io.Reader) ([]byte, error) {
 	return bodyBytes, nil
 }
 
+// 窗口指标逐字段转换，超出 float64 范围的数字只影响该指标。
+func newUsageDecoder(data []byte) *json.Decoder {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	return decoder
+}
+
 func normalizeUsageSnapshot(channelID int, credentials *OAuth2Credentials, statusCode int, bodyBytes []byte) (*CodexUsageSnapshot, error) {
 	snapshot := &CodexUsageSnapshot{
 		ChannelID:      channelID,
@@ -522,7 +547,12 @@ func normalizeUsageSnapshot(channelID int, credentials *OAuth2Credentials, statu
 		snapshot.Account = normalizeUsageAccount(nil, credentials)
 		return snapshot, fmt.Errorf("failed to decode Codex usage payload: invalid UTF-8")
 	}
-	if err := json.Unmarshal(bodyBytes, &raw); err != nil {
+	decoder := newUsageDecoder(bodyBytes)
+	err := decoder.Decode(&raw)
+	if err == nil && decoder.Decode(&struct{}{}) != io.EOF {
+		err = errors.New("unexpected data after Codex usage payload")
+	}
+	if err != nil {
 		snapshot.Raw = invalidCodexRawPlaceholder
 		snapshot.Account = normalizeUsageAccount(nil, credentials)
 		return snapshot, fmt.Errorf("failed to decode Codex usage payload: %w", err)
@@ -532,18 +562,66 @@ func normalizeUsageSnapshot(channelID int, credentials *OAuth2Credentials, statu
 	snapshot.Raw = redactUsageCredentialValues(raw, credentials)
 
 	var payload codexWhamUsageResponse
-	if err := json.Unmarshal(bodyBytes, &payload); err != nil {
+	if err := newUsageDecoder(bodyBytes).Decode(&payload); err != nil {
 		snapshot.Account = normalizeUsageAccount(nil, credentials)
 		return snapshot, fmt.Errorf("failed to normalize Codex usage payload: %w", err)
 	}
 
 	snapshot.PlanType = firstNonEmptyString(payload.PlanType, payload.RateLimit.PlanType)
 	snapshot.Account = normalizeUsageAccount(&payload, credentials)
-	snapshot.Windows = normalizeUsageWindows(&payload)
+	snapshot.Windows = normalizeUsageWindows(payload.RateLimit, true)
 	snapshot.Allowed, snapshot.LimitReached = normalizeUsageLimitState(payload.RateLimit.Allowed, payload.RateLimit.LimitReached, snapshot.Windows)
 	snapshot.RateLimitResetCredits = payload.RateLimitResetCredits
+	if len(payload.AdditionalRateLimits) > 0 {
+		snapshot.AdditionalRateLimits = normalizeAdditionalRateLimits(payload.AdditionalRateLimits, credentials)
+	}
+	var reached struct {
+		Type string `json:"type"`
+	}
+	if len(payload.RateLimitReachedType) > 0 && json.Unmarshal(payload.RateLimitReachedType, &reached) == nil {
+		snapshot.RateLimitReachedType = usageLimitText(reached.Type, credentials)
+	}
 
 	return snapshot, nil
+}
+
+func usageLimitText(value string, credentials *OAuth2Credentials) string {
+	value = strings.TrimSpace(redactUsageCredentialSecrets(value, credentials))
+	if strings.IndexFunc(value, unicode.IsControl) >= 0 {
+		return ""
+	}
+	return fmt.Sprintf("%.128s", value)
+}
+
+func normalizeAdditionalRateLimits(raw json.RawMessage, credentials *OAuth2Credentials) []CodexAdditionalRateLimit {
+	// 单项格式异常不影响主限额和其他功能的窗口。
+	decoder := newUsageDecoder(raw)
+	if token, err := decoder.Token(); err != nil || token != json.Delim('[') {
+		return nil
+	}
+	const maxLimits = 16
+	var limits []CodexAdditionalRateLimit
+	for len(limits) < maxLimits && decoder.More() {
+		var item struct {
+			LimitName      string             `json:"limit_name"`
+			MeteredFeature string             `json:"metered_feature"`
+			RateLimit      codexWhamRateLimit `json:"rate_limit"`
+		}
+		if decoder.Decode(&item) != nil {
+			continue
+		}
+		limit := CodexAdditionalRateLimit{
+			LimitName:      usageLimitText(item.LimitName, credentials),
+			MeteredFeature: usageLimitText(item.MeteredFeature, credentials),
+		}
+		if limit.LimitName == "" && limit.MeteredFeature == "" {
+			continue
+		}
+		limit.Windows = normalizeUsageWindows(item.RateLimit, false)
+		limit.Allowed, limit.LimitReached = normalizeUsageLimitState(item.RateLimit.Allowed, item.RateLimit.LimitReached, limit.Windows)
+		limits = append(limits, limit)
+	}
+	return limits
 }
 
 func normalizeResetCreditResult(channelID int, statusCode int, bodyBytes []byte) (*CodexResetResult, error) {
@@ -626,16 +704,12 @@ func normalizeUsageAccount(payload *codexWhamUsageResponse, credentials *OAuth2C
 	return account
 }
 
-func normalizeUsageWindows(payload *codexWhamUsageResponse) []CodexUsageWindow {
-	if payload == nil {
-		return []CodexUsageWindow{}
-	}
-
+func normalizeUsageWindows(limit codexWhamRateLimit, useLegacyRole bool) []CodexUsageWindow {
 	candidates := make([]usageWindowCandidate, 0, 2)
-	if candidate := newUsageWindowCandidate("primary", payload.RateLimit.PrimaryWindow); candidate != nil {
+	if candidate := newUsageWindowCandidate("primary", limit.PrimaryWindow); candidate != nil {
 		candidates = append(candidates, *candidate)
 	}
-	if candidate := newUsageWindowCandidate("secondary", payload.RateLimit.SecondaryWindow); candidate != nil {
+	if candidate := newUsageWindowCandidate("secondary", limit.SecondaryWindow); candidate != nil {
 		candidates = append(candidates, *candidate)
 	}
 	if len(candidates) == 0 {
@@ -646,7 +720,11 @@ func normalizeUsageWindows(payload *codexWhamUsageResponse) []CodexUsageWindow {
 	seenWindowKeys := make(map[string]bool, 2)
 	for _, candidate := range candidates {
 		window := candidate.window
-		switch classifyUsageWindow(candidate.source, window.WindowSeconds) {
+		legacyRole := ""
+		if useLegacyRole {
+			legacyRole = candidate.source
+		}
+		switch classifyUsageWindow(legacyRole, window.WindowSeconds) {
 		case "five_hour":
 			if !seenWindowKeys["five_hour"] {
 				window.WindowKey = "five_hour"
@@ -675,9 +753,11 @@ func newUsageWindowCandidate(source string, data *codexWhamWindow) *usageWindowC
 		return nil
 	}
 
-	windowSeconds := firstNonZeroInt64(data.LimitWindowSeconds, data.LimitWindowMinutes)
-	if windowSeconds > 0 && parseInt64(data.LimitWindowMinutes) == windowSeconds {
-		windowSeconds *= 60
+	windowSeconds := parseInt64(data.LimitWindowSeconds)
+	if windowSeconds == 0 {
+		if minutes := parseInt64(data.LimitWindowMinutes); minutes > 0 && minutes <= math.MaxInt64/60 {
+			windowSeconds = minutes * 60
+		}
 	}
 
 	usedPercent := parseOptionalFloat64(data.UsedPercent)
@@ -699,7 +779,9 @@ func newUsageWindowCandidate(source string, data *codexWhamWindow) *usageWindowC
 	resetAfterSeconds := firstNonZeroInt64(data.ResetAfterSeconds, data.ResetsInSeconds)
 	resetAt := firstNonZeroInt64(data.ResetAt, data.ResetsAt)
 	if resetAt == 0 && resetAfterSeconds != 0 {
-		resetAt = time.Now().Unix() + resetAfterSeconds
+		if now := time.Now().Unix(); resetAfterSeconds <= math.MaxInt64-now {
+			resetAt = now + resetAfterSeconds
+		}
 	}
 
 	return &usageWindowCandidate{
@@ -726,6 +808,9 @@ func normalizeUsageMetrics(explicitUsedPercent, used, limit *float64) (*float64,
 		derivedUsageRatioValue := clampUsageRatio(*used / *limit)
 		if explicitUsedPercent != nil {
 			return explicitUsedPercent, &derivedUsageRatioValue
+		}
+		if math.IsInf(derivedUsedPercentValue, 0) {
+			return nil, nil
 		}
 		return &derivedUsedPercentValue, &derivedUsageRatioValue
 	}
@@ -885,66 +970,43 @@ func extractUsageErrorMessage(raw any, statusCode int) string {
 	return fmt.Sprintf("upstream status %d", statusCode)
 }
 
+func usageNumber(value any) json.Number {
+	switch typed := value.(type) {
+	case json.Number:
+		return typed
+	case string:
+		return json.Number(strings.TrimSpace(typed))
+	default:
+		return ""
+	}
+}
+
 func parseOptionalFloat64(value any) *float64 {
-	parsed := parseFloat64(value)
-	if !hasMeaningfulNumber(value) {
+	number := usageNumber(value)
+	if number == "" {
+		return nil
+	}
+	parsed, err := number.Float64()
+	if err != nil || parsed < 0 || math.IsNaN(parsed) || math.IsInf(parsed, 0) {
 		return nil
 	}
 	return &parsed
 }
 
-func parseFloat64(value any) float64 {
-	switch typed := value.(type) {
-	case float64:
-		return typed
-	case float32:
-		return float64(typed)
-	case int:
-		return float64(typed)
-	case int64:
-		return float64(typed)
-	case int32:
-		return float64(typed)
-	case json.Number:
-		parsed, _ := typed.Float64()
-		return parsed
-	case string:
-		var parsed json.Number = json.Number(strings.TrimSpace(typed))
-		floatValue, err := parsed.Float64()
-		if err == nil {
-			return floatValue
-		}
-	}
-	return 0
-}
-
 func parseInt64(value any) int64 {
-	switch typed := value.(type) {
-	case int64:
-		return typed
-	case int:
-		return int64(typed)
-	case int32:
-		return int64(typed)
-	case float64:
-		return int64(typed)
-	case float32:
-		return int64(typed)
-	case json.Number:
-		parsed, _ := typed.Int64()
-		return parsed
-	case string:
-		var parsed json.Number = json.Number(strings.TrimSpace(typed))
-		intValue, err := parsed.Int64()
-		if err == nil {
-			return intValue
-		}
-		floatValue, err := parsed.Float64()
-		if err == nil {
-			return int64(floatValue)
-		}
+	number := usageNumber(value)
+	if number == "" {
+		return 0
 	}
-	return 0
+	if seconds, err := number.Int64(); err == nil {
+		return seconds
+	}
+	// 上游也会返回小数秒或指数形式，沿用截断到整秒的行为。
+	seconds, err := number.Float64()
+	if err != nil || math.IsNaN(seconds) || seconds < math.MinInt64 || seconds >= 1<<63 {
+		return 0
+	}
+	return int64(seconds)
 }
 
 func firstNonZeroInt64(values ...any) int64 {
@@ -980,17 +1042,6 @@ func stringifyJSONValue(value any) string {
 			return ""
 		}
 		return text
-	}
-}
-
-func hasMeaningfulNumber(value any) bool {
-	switch typed := value.(type) {
-	case nil:
-		return false
-	case string:
-		return strings.TrimSpace(typed) != ""
-	default:
-		return true
 	}
 }
 

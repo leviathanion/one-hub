@@ -222,6 +222,179 @@ func TestNormalizeUsageSnapshotPreservesUnknownLimitState(t *testing.T) {
 	}
 }
 
+func TestUsageDetailSeparatesAdditionalRateLimitsFromPreview(t *testing.T) {
+	snapshot, err := normalizeUsageSnapshot(42, nil, http.StatusOK, []byte(`{
+		"rate_limit":{"primary_window":{"used_percent":100,"limit_window_seconds":18000}},
+		"rate_limit_reached_type":{"type":"workspace_member_usage_limit_reached","other":"private"},
+		"additional_rate_limits":[
+			{"limit_name":"Spark","metered_feature":"codex_spark","rate_limit":{
+				"allowed":true,"limit_reached":false,
+				"primary_window":{"used_percent":0,"limit_window_seconds":900,"reset_at":12345},
+				"secondary_window":{"used":3,"limit":4,"limit_window_seconds":604800}
+			}},
+			{"limit_name":"broken","rate_limit":{"primary_window":"invalid"}},
+			{"limit_name":"Review","rate_limit":{"secondary_window":{"used_percent":100}}},
+			{"metered_feature":"other","rate_limit":{"primary_window":{"used_percent":"NaN"}}}
+		]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.RateLimitReachedType != "workspace_member_usage_limit_reached" || len(snapshot.AdditionalRateLimits) != 3 {
+		t.Fatalf("unexpected detail: %+v", snapshot)
+	}
+	spark, review, other := snapshot.AdditionalRateLimits[0], snapshot.AdditionalRateLimits[1], snapshot.AdditionalRateLimits[2]
+	if spark.LimitName != "Spark" || spark.MeteredFeature != "codex_spark" || spark.Allowed == nil || !*spark.Allowed || spark.LimitReached == nil || *spark.LimitReached || len(spark.Windows) != 2 {
+		t.Fatalf("unexpected feature state: %+v", spark)
+	}
+	if spark.Windows[0].WindowSeconds != 900 || spark.Windows[0].ResetsAt != 12345 || !optionalFloat64Equals(spark.Windows[0].UsageRatio, 0) ||
+		spark.Windows[1].WindowKey != "weekly" || !optionalFloat64Equals(spark.Windows[1].UsageRatio, 0.75) {
+		t.Fatalf("lost custom or weekly window: %+v", spark.Windows)
+	}
+	if review.LimitReached == nil || !*review.LimitReached || other.Allowed != nil || other.LimitReached != nil {
+		t.Fatalf("independent usage states were lost: %+v, %+v", review, other)
+	}
+	if _, err := json.Marshal(snapshot); err != nil {
+		t.Fatalf("invalid optional metric broke the detail response: %v", err)
+	}
+	preview := BuildUsagePreview(snapshot)
+	if preview.Allowed == nil || *preview.Allowed || len(preview.Windows) != 1 || !optionalFloat64Equals(preview.Windows[0].UsedPercent, 100) {
+		t.Fatalf("additional limits changed the main preview: %+v", preview)
+	}
+	encoded, err := json.Marshal(preview)
+	if err != nil || strings.Contains(string(encoded), "additional_rate_limits") || strings.Contains(string(encoded), "rate_limit_reached_type") {
+		t.Fatalf("preview exposed detail-only fields: %s, %v", encoded, err)
+	}
+}
+
+func TestUsageDetailKeepsInvalidMetricsAndMissingFeatureDurationsUnknown(t *testing.T) {
+	snapshot, err := normalizeUsageSnapshot(42, nil, http.StatusOK, []byte(`{
+		"rate_limit":{"primary_window":{"used_percent":25},"secondary_window":{"used_percent":10}},
+		"additional_rate_limits":[
+			{"limit_name":"Spark","rate_limit":{
+				"primary_window":{"used_percent":"unknown","used":-1,"limit":50},"secondary_window":{"used_percent":{},"used":-3,"limit":1}
+			}},
+			{"limit_name":"Review","rate_limit":{"primary_window":{"used_percent":"0","limit_window_seconds":18000}}}
+		]
+	}`))
+	if err != nil || len(snapshot.AdditionalRateLimits) != 2 || len(snapshot.Windows) != 2 {
+		t.Fatalf("unexpected detail: %+v, %v", snapshot, err)
+	}
+	if snapshot.Windows[0].WindowKey != "weekly" || snapshot.Windows[1].WindowKey != "five_hour" {
+		t.Fatalf("main limit lost its legacy roles: %+v", snapshot.Windows)
+	}
+	spark, review := snapshot.AdditionalRateLimits[0], snapshot.AdditionalRateLimits[1]
+	if spark.Allowed != nil || spark.LimitReached != nil || len(spark.Windows) != 2 {
+		t.Fatalf("invalid metrics inferred a feature status: %+v", spark)
+	}
+	for i, label := range []string{"Primary", "Secondary"} {
+		window := spark.Windows[i]
+		if window.WindowKey != "custom" || window.Label != label || window.UsedPercent != nil || window.UsageRatio != nil {
+			t.Fatalf("invented a duration or metric for %s: %+v", label, window)
+		}
+	}
+	if len(review.Windows) != 1 || review.Windows[0].WindowKey != "five_hour" || !optionalFloat64Equals(review.Windows[0].UsageRatio, 0) || review.Allowed == nil || !*review.Allowed {
+		t.Fatalf("explicit duration and zero must remain known: %+v", review)
+	}
+}
+
+func TestUsageDetailRejectsUnrepresentableFeaturePercentages(t *testing.T) {
+	snapshot, err := normalizeUsageSnapshot(42, nil, http.StatusOK, []byte(`{
+		"rate_limit":{"primary_window":{"used_percent":25}},
+		"additional_rate_limits":[
+			{"limit_name":"overflow","rate_limit":{"primary_window":{"used_percent":1e999}}},
+			{"limit_name":"derived","rate_limit":{"primary_window":{"used":1e308,"limit":1}}},
+			{"limit_name":"negative","rate_limit":{"primary_window":{"used_percent":-1}}}
+		]
+	}`))
+	if err != nil || len(snapshot.Windows) != 1 || !optionalFloat64Equals(snapshot.Windows[0].UsedPercent, 25) {
+		t.Fatalf("lost main usage: %+v, %v", snapshot, err)
+	}
+	if len(snapshot.AdditionalRateLimits) != 3 || snapshot.AdditionalRateLimits[0].LimitName != "overflow" {
+		t.Fatalf("无效百分比导致限额项丢失，得到 %+v", snapshot.AdditionalRateLimits)
+	}
+	for _, limit := range snapshot.AdditionalRateLimits {
+		if len(limit.Windows) != 1 || limit.Windows[0].UsedPercent != nil || limit.Windows[0].UsageRatio != nil {
+			t.Fatalf("invalid percentage retained: %+v", limit)
+		}
+	}
+	if _, err := json.Marshal(snapshot); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUsageWindowMetricsFailIndependently(t *testing.T) {
+	for _, value := range []string{"1e999", `"1e999"`} {
+		limit := `{"allowed":true,
+			"primary_window":{"used_percent":` + value + `,"limit_window_seconds":18000.0,"reset_at":"12345.9"},
+			"secondary_window":{"used_percent":31,"limit_window_seconds":"604800","reset_at":12345.9}
+		}`
+		body := `{"rate_limit":` + limit + `,"additional_rate_limits":[{"limit_name":"Review","rate_limit":` + limit + `}]}`
+		snapshot, err := normalizeUsageSnapshot(42, nil, http.StatusOK, []byte(body))
+		if err != nil || len(snapshot.AdditionalRateLimits) != 1 {
+			t.Fatalf("百分比 %s 导致限额丢失，得到 %+v，错误 %v", value, snapshot, err)
+		}
+		review := snapshot.AdditionalRateLimits[0]
+		if review.LimitName != "Review" || review.Allowed == nil || !*review.Allowed || snapshot.Allowed == nil || !*snapshot.Allowed {
+			t.Fatalf("百分比 %s 影响了独立限额状态，得到 %+v", value, snapshot)
+		}
+		for _, windows := range [][]CodexUsageWindow{snapshot.Windows, review.Windows} {
+			if len(windows) != 2 || windows[0].UsedPercent != nil || windows[0].UsageRatio != nil || !optionalFloat64Equals(windows[1].UsedPercent, 31) ||
+				windows[0].WindowKey != "five_hour" || windows[1].WindowKey != "weekly" || windows[0].ResetsAt != 12345 || windows[1].ResetsAt != 12345 {
+				t.Fatalf("百分比 %s 影响了其他用量或窗口时间，得到 %+v", value, windows)
+			}
+		}
+	}
+}
+
+func TestUsageWindowTimeOverflowDoesNotWrap(t *testing.T) {
+	snapshot, err := normalizeUsageSnapshot(42, nil, http.StatusOK, []byte(`{"rate_limit":{
+		"primary_window":{"limit_window_minutes":9223372036854775807,"reset_after_seconds":9223372036854775807},
+		"secondary_window":{"limit_window_seconds":1e999,"limit_window_minutes":"300","reset_at":9223372036854775808,"resets_at":1.5e4}
+	}}`))
+	if err != nil || len(snapshot.Windows) != 2 {
+		t.Fatalf("窗口丢失，得到 %+v，错误 %v", snapshot, err)
+	}
+	if snapshot.Windows[0].WindowSeconds != 0 || snapshot.Windows[0].ResetsAt != 0 ||
+		snapshot.Windows[1].WindowSeconds != 18000 || snapshot.Windows[1].ResetsAt != 15000 {
+		t.Fatalf("窗口时间计算溢出或丢失备用值，得到 %+v", snapshot.Windows)
+	}
+}
+
+func TestUsageDetailIgnoresMalformedOptionalLimits(t *testing.T) {
+	for _, extra := range []string{
+		`"additional_rate_limits":{},"rate_limit_reached_type":"unexpected"`,
+		`"additional_rate_limits":[null,42,{}, {"limit_name":{"nested":"private"}}],"rate_limit_reached_type":{"type":[]}`,
+		`"additional_rate_limits":null,"rate_limit_reached_type":null`,
+	} {
+		body := `{"rate_limit":{"primary_window":{"used_percent":10}},` + extra + `}`
+		snapshot, err := normalizeUsageSnapshot(42, nil, http.StatusOK, []byte(body))
+		if err != nil || len(snapshot.Windows) != 1 || !optionalFloat64Equals(snapshot.Windows[0].UsedPercent, 10) ||
+			len(snapshot.AdditionalRateLimits) != 0 || snapshot.RateLimitReachedType != "" {
+			t.Fatalf("malformed optional fields affected detail: %+v, %v", snapshot, err)
+		}
+	}
+}
+
+func TestUsageDetailBoundsAndRedactsLimitText(t *testing.T) {
+	credentials := &OAuth2Credentials{AccessToken: "access-secret", RefreshToken: "refresh-secret"}
+	entry := `{"limit_name":"access-secret ` + strings.Repeat("界", 140) + `","metered_feature":"token=private","unexpected":"private"}`
+	body := `{"rate_limit_reached_type":{"type":"future_refresh-secret"},"additional_rate_limits":[` +
+		`{"limit_name":"bad\nline"},` + strings.Repeat(entry+`,`, 20) + `null]}`
+	snapshot, err := normalizeUsageSnapshot(42, credentials, http.StatusOK, []byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	detail := cloneCodexUsageSnapshot(snapshot, false)
+	if len(detail.AdditionalRateLimits) != 16 || len([]rune(detail.AdditionalRateLimits[0].LimitName)) != 128 || detail.RateLimitReachedType != "future_[redacted]" {
+		t.Fatalf("unexpected bounded detail: %+v", detail)
+	}
+	encoded, err := json.Marshal(detail)
+	if err != nil || strings.Contains(string(encoded), "secret") || strings.Contains(string(encoded), "private") || strings.Contains(string(encoded), "bad") {
+		t.Fatalf("unsafe detail: %s, %v", encoded, err)
+	}
+}
+
 func TestNormalizeUsageSnapshotIncludesResetCreditCount(t *testing.T) {
 	body := []byte(`{
 		"plan_type": "pro",
@@ -544,6 +717,8 @@ func TestGetUsageSnapshotDoesNotCacheDebugRawPayload(t *testing.T) {
 		_, _ = w.Write([]byte(`{
 			"plan_type": "pro",
 			"email": "user@example.com",
+			"additional_rate_limits": [{"limit_name":"Spark","rate_limit":{"primary_window":{"used_percent":12}}}],
+			"rate_limit_reached_type": {"type":"future_limit"},
 			"rate_limit": {
 				"allowed": true,
 				"limit_reached": false,
@@ -579,6 +754,10 @@ func TestGetUsageSnapshotDoesNotCacheDebugRawPayload(t *testing.T) {
 	}
 	if defaultSnapshot.Raw != nil {
 		t.Fatalf("expected default cached snapshot to omit raw payload, got %#v", defaultSnapshot.Raw)
+	}
+	if defaultSnapshot.RateLimitReachedType != "future_limit" || len(defaultSnapshot.AdditionalRateLimits) != 1 ||
+		len(defaultSnapshot.AdditionalRateLimits[0].Windows) != 1 || !optionalFloat64Equals(defaultSnapshot.AdditionalRateLimits[0].Windows[0].UsedPercent, 12) {
+		t.Fatalf("detail cache lost optional limits: %+v", defaultSnapshot)
 	}
 	cached, cacheErr := getCachedUsageSnapshotForChannel(provider.Channel)
 	if cacheErr != nil {
@@ -928,12 +1107,11 @@ func TestBuildUsagePreviewClonesWindowSlice(t *testing.T) {
 }
 
 func TestNormalizeUsageSnapshotOmitsRawBodyWhenJSONIsInvalid(t *testing.T) {
-	snapshot, err := normalizeUsageSnapshot(9, nil, http.StatusBadGateway, []byte("not-json"))
-	if err == nil {
-		t.Fatal("expected invalid json payload to fail normalization")
-	}
-	if snapshot == nil || snapshot.Raw != invalidCodexRawPlaceholder {
-		t.Fatalf("expected safe invalid-json placeholder, got %+v", snapshot)
+	for _, body := range []string{"not-json", `{"rate_limit":{}} {}`} {
+		snapshot, err := normalizeUsageSnapshot(9, nil, http.StatusBadGateway, []byte(body))
+		if err == nil || snapshot == nil || snapshot.Raw != invalidCodexRawPlaceholder {
+			t.Fatalf("无效 JSON 不能作为用量详情，得到 %+v，错误 %v", snapshot, err)
+		}
 	}
 }
 

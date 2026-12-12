@@ -64,6 +64,12 @@ export function normalizeCodexUsageSnapshot(source) {
   if (account) {
     normalized.account = account;
   }
+  if (typeof source.rate_limit_reached_type === 'string') {
+    normalized.rate_limit_reached_type = source.rate_limit_reached_type;
+  }
+  if (Array.isArray(source.additional_rate_limits)) {
+    normalized.additional_rate_limits = source.additional_rate_limits;
+  }
   if (source.raw !== undefined) {
     normalized.raw = source.raw;
   }
@@ -173,7 +179,7 @@ export function formatCodexResetCountdown(windowData, t, nowSeconds = Date.now()
   let remainingSeconds = null;
   if (resetAt != null && resetAt > 0) {
     remainingSeconds = Math.ceil(resetAt - nowSeconds);
-  } else if (resetInSeconds != null) {
+  } else if (resetInSeconds != null && resetInSeconds > 0) {
     remainingSeconds = Math.ceil(resetInSeconds);
   }
 
