@@ -45,6 +45,27 @@ function section(label) {
   return match[1];
 }
 
+test('OpenAI TTL 跟随同组缓存写入倍率，未设置时才跟随输入倍率', () => {
+  for (const [parent, expected] of [
+    [0, 0],
+    ['1.5', 1.5],
+    ['', 2],
+    [undefined, 2]
+  ]) {
+    const extra = { ttl_30m_tokens: 1, ttl_12h_tokens: 3, ephemeral_1h_input_tokens: 4 };
+    if (parent !== undefined) extra.cache_write_tokens = parent;
+    const multipliers = { input: 2, extra_multipliers: extra };
+    const rules = { version: 2, service_tier: [{ ...value.service_tier[0], multipliers }] };
+    const text = renderToStaticMarkup(createElement(I18nextProvider, { i18n }, createElement(Editor, { value: rules, onChange() {} })))
+      .replace(/<style[^>]*>[\s\S]*?<\/style>/g, '')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ');
+    assert.ok(text.includes(`OpenAI 30 分钟缓存写入 留空／跟随时的倍率：${expected}`));
+    assert.ok(text.includes(`OpenAI 12 小时缓存写入 留空／跟随时的倍率：${expected}`));
+    assert.ok(text.includes('Claude 1 小时缓存写入 留空／跟随时的倍率：2'));
+  }
+});
+
 test('服务档位和速度只展示自己的条件，没有名称或排序', () => {
   const tiers = section('实际服务档位（service_tier）');
   assert.match(tiers, /flex/);

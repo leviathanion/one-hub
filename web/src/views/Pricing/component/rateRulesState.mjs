@@ -1,7 +1,11 @@
+import { isBlankExtraRatio, numericExtraRatios } from './extraRatiosState.mjs';
+
 export const RATE_RULE_GROUPS = ['service_tier', 'speed', 'long_context', 'schedule'];
 export const RATE_EXTRA_KEYS = [
   'cached_tokens',
   'cache_write_tokens',
+  'ttl_30m_tokens',
+  'ttl_12h_tokens',
   'cache_creation_input_tokens',
   'cache_read_input_tokens',
   'ephemeral_5m_input_tokens',
@@ -143,7 +147,7 @@ export function validateRateRules(rules = {}) {
       for (const key of ['all', 'input', 'output'])
         if (multipliers[key] !== undefined && !number(multipliers[key])) fail(`${path}.multipliers.${key}`);
       for (const [key, value] of Object.entries(multipliers.extra_multipliers || {}))
-        if (!RATE_EXTRA_KEYS.includes(key) || !number(value)) fail(`${path}.multipliers.${key}`);
+        if (!RATE_EXTRA_KEYS.includes(key) || (!isBlankExtraRatio(value) && !number(value))) fail(`${path}.multipliers.${key}`);
     }
   }
   return errors;
@@ -157,8 +161,7 @@ export function normalizeRateRules(rules = {}) {
   for (const [, rule] of rateRuleEntries(result)) {
     for (const key of ['all', 'input', 'output'])
       if (rule.multipliers[key] !== undefined) rule.multipliers[key] = Number(rule.multipliers[key]);
-    for (const key of Object.keys(rule.multipliers.extra_multipliers || {}))
-      rule.multipliers.extra_multipliers[key] = Number(rule.multipliers.extra_multipliers[key]);
+    if (rule.multipliers.extra_multipliers) rule.multipliers.extra_multipliers = numericExtraRatios(rule.multipliers.extra_multipliers);
     for (const key of Object.keys(rule.when.input_tokens || {})) rule.when.input_tokens[key] = Number(rule.when.input_tokens[key]);
   }
   return result;

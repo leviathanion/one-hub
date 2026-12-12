@@ -117,6 +117,8 @@ lastUpdated: true
 }
 ```
 
+OpenAI Responses 可在 `service_tier` 规则选择 `ultrafast`，倍率由管理员配置，按上游实际返回的档位生效。写入分项 `ttl_30m_tokens` 和 `ttl_12h_tokens` 可单独设置倍率；未覆盖的分项先继承同一条规则的 `cache_write_tokens` 倍率，再回退到输入和全部倍率。试算填写总写入或 TTL 分项其中一种，不能重复填报。详见[扩展倍率](../deployment/ExtraRatios.md)。
+
 `cache_read_input_tokens` 是 Claude 缓存读取 key；OpenAI 缓存命中用 `cached_tokens`，两者独立。其他协议可能使用不同 key，应在配置项列表中选择对应项，不自行猜测字段别名。
 
 ### 长上下文涨价，但缓存不涨价
