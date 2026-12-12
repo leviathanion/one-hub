@@ -95,8 +95,14 @@ func responseStoredLifecycleStream(c *gin.Context, response *http.Response, owne
 	c.Writer.WriteHeader(response.StatusCode)
 	framer := commonresponses.NewSSEChunkFramer(responsesStreamMaxEventBytes)
 	credentials := requestctx.ProviderCredentials(c)
+	firstEvent := true
+	write := func(bom, event string) error {
+		return ioOwner.WriteEvent(bom + redactProviderSSEEvent(event, credentials...))
+	}
 	deliver := func(event string) (bool, error) {
-		if err := ioOwner.WriteEvent(redactProviderSSEEvent(event, credentials...)); err != nil {
+		bom, event := splitSSEStart(c, event, firstEvent)
+		firstEvent = false
+		if err := write(bom, event); err != nil {
 			return true, err
 		}
 		if payload, ok := commonresponses.SSEDataPayload(event); ok && sink != nil {
@@ -120,14 +126,15 @@ func responseStoredLifecycleStream(c *gin.Context, response *http.Response, owne
 			}
 		}
 		if readErr != nil {
+			// Read 可以同时返回数据和错误。未分帧的尾部只交付，不参与计费。
+			if pending := framer.TakePending(); pending != "" {
+				if err := write(splitSSEStart(c, pending, firstEvent)); err != nil {
+					panic(http.ErrAbortHandler)
+				}
+			}
 			if readErr != io.EOF {
 				logger.LogError(c.Request.Context(), "stored response stream read failed: "+readErr.Error())
 				panic(http.ErrAbortHandler)
-			}
-			if pending := framer.TakePending(); pending != "" {
-				if _, err := deliver(pending); err != nil {
-					panic(http.ErrAbortHandler)
-				}
 			}
 			return nil
 		}

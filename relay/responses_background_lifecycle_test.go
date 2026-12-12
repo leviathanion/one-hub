@@ -23,6 +23,7 @@ func TestStoredLifecycleStreamDropsStaleBodyHeadersBeforeDelivery(t *testing.T) 
 		wire string
 	}{
 		{name: "first event error", wire: errorEvent},
+		{name: "initial BOM", wire: "\uFEFFdata: {\"type\":\"error\",\"message\":\"" + credential + "\"}\n\n"},
 		{name: "error after delivered event", wire: futureEvent + errorEvent},
 		{name: "unmodified extension", wire: futureEvent},
 	} {

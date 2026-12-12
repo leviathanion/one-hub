@@ -15,6 +15,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"one-api/common/config"
 	"one-api/common/groupctx"
+	"one-api/common/providerresponse"
 	"one-api/common/requester"
 	commonresponses "one-api/common/responses"
 	"one-api/model"
@@ -242,6 +243,49 @@ func TestResponsesHTTPTransportEndsAndSettlesOnce(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+type truncatedResponsesBody string
+
+func (body truncatedResponsesBody) Read(p []byte) (int, error) {
+	return copy(p, body), io.ErrUnexpectedEOF
+}
+
+func TestStoredResponsesStreamForwardsReadTailBeforeAbort(t *testing.T) {
+	const wire = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"first\"}\n\n" +
+		"data: {\"type\":\"response.output_text.delta\",\"delta\":\"tail\"}\n"
+	for _, h2 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("h2=%t", h2), func(t *testing.T) {
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				c, _ := gin.CreateTestContext(w)
+				c.Request = r
+				response := &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"text/event-stream"}},
+					Body:       io.NopCloser(truncatedResponsesBody(wire)),
+				}
+				responseStoredLifecycleClient(c, response, &model.ResponseOwner{ResponseID: "resp_stored"}, providerresponse.Policy{
+					Operation: providerresponse.OperationResponsesRetrieve, DataPath: providerresponse.DataPathExactWire, BodyUnmodified: true,
+				})
+			}))
+			server.EnableHTTP2 = h2
+			if h2 {
+				server.StartTLS()
+			} else {
+				server.Start()
+			}
+			defer server.Close()
+			res, err := server.Client().Get(server.URL + "/v1/responses/resp_stored?stream=true")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			got, err := io.ReadAll(res.Body)
+			if err == nil || string(got) != wire {
+				t.Fatalf("断流应保留已读字节并异常结束，err=%v body=%q", err, got)
+			}
+		})
 	}
 }
 
