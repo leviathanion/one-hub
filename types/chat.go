@@ -115,26 +115,22 @@ type ChatCompletionMessage struct {
 }
 
 func (m ChatCompletionMessage) StringContent() string {
-	content, ok := m.Content.(string)
-	if ok {
+	var text strings.Builder
+	switch content := m.Content.(type) {
+	case string:
 		return content
-	}
-	contentList, ok := m.Content.([]any)
-	if ok {
-		var contentStr string
-		for _, contentItem := range contentList {
-			contentMap, ok := contentItem.(map[string]any)
-			if !ok {
-				continue
-			}
-
-			if subStr, ok := contentMap["text"].(string); ok && subStr != "" {
-				contentStr += subStr
-			}
+	case []ChatMessagePart:
+		for _, part := range content {
+			text.WriteString(part.Text)
 		}
-		return contentStr
+	case []any:
+		for _, item := range content {
+			part, _ := item.(map[string]any)
+			value, _ := part["text"].(string)
+			text.WriteString(value)
+		}
 	}
-	return ""
+	return text.String()
 }
 
 func (m ChatCompletionMessage) ParseContent() []ChatMessagePart {

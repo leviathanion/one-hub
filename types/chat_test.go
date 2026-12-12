@@ -5,6 +5,29 @@ import (
 	"testing"
 )
 
+func TestChatMessageStringContentPreservesTextAcrossWireRoundTrip(t *testing.T) {
+	message := ChatCompletionMessage{Content: []ChatMessagePart{
+		{Type: ContentTypeText, Text: "one "},
+		{Type: ContentTypeImageURL, ImageURL: &ChatMessageImageURL{URL: "https://example.com/image.png"}},
+		{Type: ContentTypeText, Text: "\ntwo"},
+	}}
+	const want = "one \ntwo"
+	if got := message.StringContent(); got != want {
+		t.Fatalf("typed parts produced %q, want %q", got, want)
+	}
+	raw, err := json.Marshal(message)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded ChatCompletionMessage
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if got := decoded.StringContent(); got != want {
+		t.Fatalf("decoded parts produced %q, want %q", got, want)
+	}
+}
+
 func TestEffectiveReasoningPrefersStructuredConfigAndFallsBackToOfficialEffort(t *testing.T) {
 	officialEffort := "high"
 	structured := &ChatReasoning{MaxTokens: 512, Effort: "low"}

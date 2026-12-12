@@ -117,7 +117,7 @@ func (p *GeminiProvider) newChatHTTPRequest(modelName string, stream bool, body 
 }
 
 func ConvertFromChatOpenai(request *types.ChatCompletionRequest) (*GeminiChatRequest, *types.OpenAIErrorWithStatusCode) {
-	if err := ValidateNativeChatRequest(request.Model, request, "Gemini Chat"); err != nil {
+	if err := validateNativeChatOptions(request.Model, request, "Gemini Chat"); err != nil {
 		code := "unsupported_capability"
 		if capabilityErr, ok := err.(*base.RequestCapabilityError); ok {
 			switch capabilityErr.Param {

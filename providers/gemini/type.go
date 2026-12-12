@@ -170,27 +170,16 @@ type GeminiPartCodeExecutionResult struct {
 }
 
 type GeminiFunctionCall struct {
+	ID   json.RawMessage `json:"id,omitempty"`
 	Name string          `json:"name,omitempty"`
 	Args json.RawMessage `json:"args,omitempty"`
 }
 
-var emptyGeminiToolArgs = json.RawMessage("{}")
-
-func normalizeGeminiToolArgs(arguments string) json.RawMessage {
-	trimmed := strings.TrimSpace(arguments)
-	if trimmed == "" {
-		return emptyGeminiToolArgs
+func geminiToolArgs(arguments string) string {
+	if arguments == "" {
+		return "{}"
 	}
-
-	if trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
-		return emptyGeminiToolArgs
-	}
-
-	if !json.Valid([]byte(trimmed)) {
-		return emptyGeminiToolArgs
-	}
-
-	return json.RawMessage(trimmed)
+	return arguments
 }
 
 func (candidate *GeminiChatCandidate) ToOpenAIStreamChoice(request *types.ChatCompletionRequest) types.ChatCompletionStreamChoice {
@@ -771,53 +760,77 @@ func (p *GeminiProvider) NormalizeChatRemoteMedia(request *types.ChatCompletionR
 	return NormalizeAssistantImageHistory(request)
 }
 
+func geminiToolID(id string) json.RawMessage {
+	if id == "" {
+		return nil
+	}
+	raw, _ := json.Marshal(id)
+	return raw
+}
+
+type chatToolHistory map[string]string
+
+// 准入和转换都只用先前的调用补全结果中缺失的函数名。
+func (names chatToolHistory) resolve(message types.ChatCompletionMessage) (calls []*types.ChatCompletionToolCalls, resultName string, err error) {
+	isResult := message.Role == types.ChatMessageRoleFunction || message.Role == types.ChatMessageRoleTool
+	if message.IsSystemRole() || isResult {
+		// 指令和工具结果都投影为单个字符串，不能保留图文顺序。
+		for _, part := range message.ParseContent() {
+			if strings.TrimSpace(part.Type) == types.ContentTypeImageURL {
+				return nil, "", &base.RequestCapabilityError{Param: "messages", Message: "Gemini Chat cannot represent image_url in a " + message.Role + " message"}
+			}
+		}
+	}
+	if message.IsSystemRole() {
+		return nil, "", nil
+	}
+	calls = message.ToolCalls
+	if len(calls) == 0 && message.FunctionCall != nil {
+		// 旧式 function_call 没有调用 ID。
+		calls = []*types.ChatCompletionToolCalls{{Function: message.FunctionCall}}
+	}
+	for _, tool := range calls {
+		args := geminiToolArgs(tool.Function.Arguments)
+		if !strings.HasPrefix(strings.TrimSpace(args), "{") || !json.Valid([]byte(args)) {
+			return nil, "", &base.RequestCapabilityError{Param: "messages", Message: "Gemini function arguments must be a JSON object"}
+		}
+		if tool.Id != "" {
+			names[tool.Id] = tool.Function.Name
+		}
+	}
+	if len(calls) == 0 && isResult {
+		resultName = names[message.ToolCallID]
+		if message.Name != nil && *message.Name != "" {
+			resultName = *message.Name
+		}
+		if resultName == "" {
+			return nil, "", &base.RequestCapabilityError{Param: "messages", Message: "Gemini tool result requires a name or matching tool_call_id"}
+		}
+	}
+	return calls, resultName, nil
+}
+
 func OpenAIToGeminiChatContent(openaiContents []types.ChatCompletionMessage) ([]GeminiChatContent, string, *types.OpenAIErrorWithStatusCode) {
 	contents := make([]GeminiChatContent, 0)
-	// useToolName := ""
 	var systemContent []string
-	toolCallId := make(map[string]string)
+	history := make(chatToolHistory)
 
 	for _, openaiContent := range openaiContents {
+		calls, name, err := history.resolve(openaiContent)
+		if err != nil {
+			return nil, "", common.StringErrorWrapperLocal(err.Error(), "unsupported_capability", http.StatusBadRequest)
+		}
 		if openaiContent.IsSystemRole() {
 			systemContent = append(systemContent, openaiContent.StringContent())
 			continue
 		}
-
-		content := GeminiChatContent{
-			Role:  ConvertRole(openaiContent.Role),
-			Parts: make([]GeminiPart, 0),
-		}
-		openaiContent.FuncToToolCalls()
-
-		if openaiContent.ToolCalls != nil {
-			for _, toolCall := range openaiContent.ToolCalls {
-				toolCallId[toolCall.Id] = toolCall.Function.Name
-
-				args := normalizeGeminiToolArgs(toolCall.Function.Arguments)
-
-				content.Parts = append(content.Parts, GeminiPart{
-					FunctionCall: &GeminiFunctionCall{
-						Name: toolCall.Function.Name,
-						Args: args,
-					},
-				})
-			}
-			text := openaiContent.StringContent()
-			if text != "" {
-				contents = append(contents, createSystemResponse(text))
-			}
-		} else if openaiContent.Role == types.ChatMessageRoleFunction || openaiContent.Role == types.ChatMessageRoleTool {
-			if openaiContent.Name == nil {
-				if toolName, exists := toolCallId[openaiContent.ToolCallID]; exists {
-					openaiContent.Name = &toolName
-				}
-			}
-
+		if name != "" {
 			functionPart := GeminiPart{
 				FunctionResponse: &GeminiFunctionResponse{
-					Name: *openaiContent.Name,
+					ID:   geminiToolID(openaiContent.ToolCallID),
+					Name: name,
 					Response: GeminiFunctionResponseContent{
-						Name:    *openaiContent.Name,
+						Name:    name,
 						Content: openaiContent.StringContent(),
 					},
 				},
@@ -833,43 +846,42 @@ func OpenAIToGeminiChatContent(openaiContents []types.ChatCompletionMessage) ([]
 			}
 
 			continue
-		} else {
-			openaiMessagePart := openaiContent.ParseContent()
-			for _, openaiPart := range openaiMessagePart {
-				if openaiPart.Type == types.ContentTypeText {
-					if openaiPart.Text == "" {
-						continue
-					}
+		}
+
+		content := GeminiChatContent{Role: ConvertRole(openaiContent.Role)}
+		for _, openaiPart := range openaiContent.ParseContent() {
+			switch strings.TrimSpace(openaiPart.Type) {
+			case types.ContentTypeText:
+				if openaiPart.Text != "" {
 					content.Parts = append(content.Parts, GeminiPart{Text: openaiPart.Text})
-				} else if openaiPart.Type == types.ContentTypeImageURL {
-					mimeType, body, err := base.DecodeChatMediaDataURI(openaiPart.ImageURL.URL)
-					if err != nil {
-						return nil, "", common.ErrorWrapper(err, "image_url_invalid", http.StatusBadRequest)
-					}
-					content.Parts = append(content.Parts, GeminiPart{
-						InlineData: &GeminiInlineData{
-							MimeType: mimeType,
-							Data:     base64.StdEncoding.EncodeToString(body),
-						},
-					})
 				}
+			case types.ContentTypeImageURL:
+				if openaiPart.ImageURL == nil {
+					return nil, "", common.StringErrorWrapperLocal("image_url is required", "image_url_invalid", http.StatusBadRequest)
+				}
+				mimeType, body, err := base.DecodeChatMediaDataURI(openaiPart.ImageURL.URL)
+				if err != nil {
+					return nil, "", common.ErrorWrapperLocal(err, "image_url_invalid", http.StatusBadRequest)
+				}
+				content.Parts = append(content.Parts, GeminiPart{
+					InlineData: &GeminiInlineData{
+						MimeType: mimeType,
+						Data:     base64.StdEncoding.EncodeToString(body),
+					},
+				})
 			}
+		}
+		for _, tool := range calls {
+			content.Parts = append(content.Parts, GeminiPart{FunctionCall: &GeminiFunctionCall{
+				ID:   geminiToolID(tool.Id),
+				Name: tool.Function.Name,
+				Args: json.RawMessage(geminiToolArgs(tool.Function.Arguments)),
+			}})
 		}
 		contents = append(contents, content)
 	}
 
 	return contents, strings.Join(systemContent, "\n"), nil
-}
-
-func createSystemResponse(text string) GeminiChatContent {
-	return GeminiChatContent{
-		Role: "model",
-		Parts: []GeminiPart{
-			{
-				Text: text,
-			},
-		},
-	}
 }
 
 type ModelListResponse struct {

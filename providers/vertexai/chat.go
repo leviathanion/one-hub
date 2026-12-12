@@ -55,6 +55,11 @@ func (p *VertexAIProvider) getChatRequest(request *types.ChatCompletionRequest) 
 		return nil, common.StringErrorWrapperLocal("vertexAI provider not found", "vertexAI_err", http.StatusInternalServerError)
 	}
 
+	vertexaiRequest, errWithCode := p.Category.ChatComplete(request)
+	if errWithCode != nil {
+		return nil, errWithCode
+	}
+
 	otherUrl := p.Category.GetOtherUrl(request.Stream)
 	modelName := p.Category.GetModelName(request.Model)
 
@@ -68,11 +73,6 @@ func (p *VertexAIProvider) getChatRequest(request *types.ChatCompletionRequest) 
 
 	if headers == nil {
 		return nil, common.ErrorWrapperLocal(nil, "invalid_vertexai_config", http.StatusInternalServerError)
-	}
-
-	vertexaiRequest, errWithCode := p.Category.ChatComplete(request)
-	if errWithCode != nil {
-		return nil, errWithCode
 	}
 
 	// 错误处理

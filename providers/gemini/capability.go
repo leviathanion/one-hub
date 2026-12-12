@@ -29,6 +29,19 @@ func (GeminiProviderFactory) AssessChatWireRequest(channel *model.Channel, canon
 }
 
 func ValidateNativeChatRequest(canonicalModel string, request *types.ChatCompletionRequest, adapter string) error {
+	if err := validateNativeChatOptions(canonicalModel, request, adapter); err != nil {
+		return err
+	}
+	history := make(chatToolHistory)
+	for _, message := range request.Messages {
+		if _, _, err := history.resolve(message); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateNativeChatOptions(canonicalModel string, request *types.ChatCompletionRequest, adapter string) error {
 	if err := base.ValidateFunctionOnlyChatRequest(request, adapter); err != nil {
 		return err
 	}
