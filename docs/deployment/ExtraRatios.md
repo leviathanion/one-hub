@@ -35,6 +35,8 @@ lastUpdated: true
 | --- | --- | --- | ---: |
 | `cached_tokens` | 缓存命中 | 输入价 | 1 |
 | `cache_write_tokens` | 缓存写入（OpenAI 字段） | 输入价 | 1.25 |
+| `ttl_30m_tokens` | OpenAI 30 分钟缓存写入 | 输入价 | 1.25 |
+| `ttl_12h_tokens` | OpenAI 12 小时缓存写入 | 输入价 | 2.5 |
 | `cache_creation_input_tokens` | 缓存写入总额（Claude `cache_creation_input_tokens`） | 输入价 | 1.25 |
 | `cache_read_input_tokens` | 缓存读取（Claude `cache_read_input_tokens`） | 输入价 | 0.1 |
 | `ephemeral_5m_input_tokens` | Claude 5 分钟缓存写入（`cache_creation.ephemeral_5m_input_tokens`） | 输入价 | 1.25 |
@@ -51,11 +53,13 @@ lastUpdated: true
 | `output_image_tokens` | 输出图像 | 输出价 | 1 |
 | `output_video_tokens` | 输出视频 | 输出价 | 1 |
 
-证据键直接使用 provider 原始字段名：OpenAI 用 `cache_write_tokens`，Claude 用 `cache_creation_input_tokens`、`cache_read_input_tokens` 和 `cache_creation` 下的两个 TTL 字段。它们都是内部计费证据，不会作为价格字段出现在公共响应里；每条 usage 只携带所属协议的字段，各自独立计价，不做别名或合并。
+证据键直接使用 provider 原始字段名：OpenAI 用 `cache_write_tokens` 或 `cache_write_tokens_details` 下的 TTL 字段，Claude 用 `cache_creation_input_tokens`、`cache_read_input_tokens` 和 `cache_creation` 下的两个 TTL 字段。它们都是内部计费证据，不会作为价格字段出现在公共响应里；每条 usage 只携带所属协议的字段，各自独立计价，不做别名或合并。
+
+OpenAI Responses 的 `cache_write_tokens_details` 同时返回两个 TTL 且与写入总量相符时，按分项替代总量计价。子项未设置时，优先采用同一模型显式配置的 `cache_write_tokens` 倍率（包括 0），没有显式配置才使用表中默认值。仅报告总量时仍按总量计价。
 
 Claude 会同时上报 `cache_creation_input_tokens` 总额和 `cache_creation` 拆分，官方保证总额等于两个 TTL 之和。计价只在两者之间二选一：拆分完整且与总额一致时按两个 TTL 键计价，否则按总额键计价，绝不重复计算。
 
-「额外扩展倍率」下拉当前提供其中 14 项；`tool_use_prompt_tokens`、`input_video_tokens`、`output_video_tokens` 需要通过 JSON 价格表的 `extra_ratios` 配置。它们的用量证据照常计费，未显式配置时使用内置默认倍率。
+「额外扩展倍率」下拉当前提供其中 16 项；`tool_use_prompt_tokens`、`input_video_tokens`、`output_video_tokens` 需要通过 JSON 价格表的 `extra_ratios` 配置。它们的用量证据照常计费，未显式配置时使用内置默认倍率。
 
 ## 计费方法
 
@@ -79,7 +83,7 @@ Claude 会同时上报 `cache_creation_input_tokens` 总额和 `cache_creation` 
 未显式配置某项时，按以下顺序取值，结果唯一：
 
 1. 该模型价格行 `extra_ratios` 的显式值（包括显式 0）；
-2. Claude TTL 例外：`ephemeral_5m_input_tokens`、`ephemeral_1h_input_tokens` 没有显式值时，读取同一行的显式 `cache_creation_input_tokens`；
+2. TTL 子项按协议回退：OpenAI 两个 TTL 键读取显式 `cache_write_tokens`；Claude 的 `ephemeral_5m_input_tokens`、`ephemeral_1h_input_tokens` 没有显式值时，读取同一行的显式 `cache_creation_input_tokens`；
 3. 上表的内置默认倍率；
 4. 1。
 

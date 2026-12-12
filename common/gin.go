@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/gin-gonic/gin/binding"
 	"github.com/go-playground/validator/v10"
 )
 
@@ -317,6 +318,10 @@ func CloneReusableBodyMap(c *gin.Context) (map[string]interface{}, error) {
 }
 
 func UnmarshalBodyReusable(c *gin.Context, v any) error {
+	return UnmarshalBodyReusableWith(c, v, binding.Default(c.Request.Method, c.ContentType()))
+}
+
+func UnmarshalBodyReusableWith(c *gin.Context, v any, binder binding.Binding) error {
 	requestBody, err := CacheRequestBody(c)
 	if err != nil {
 		return err
@@ -325,8 +330,7 @@ func UnmarshalBodyReusable(c *gin.Context, v any) error {
 		return fmt.Errorf("request body must be an object")
 	}
 
-	c.Request.Body = io.NopCloser(bytes.NewBuffer(requestBody))
-	err = c.ShouldBind(v)
+	err = c.ShouldBindWith(v, binder)
 	if err != nil {
 		if errs, ok := err.(validator.ValidationErrors); ok {
 			// 返回第一个错误字段的名称
@@ -335,7 +339,6 @@ func UnmarshalBodyReusable(c *gin.Context, v any) error {
 		return err
 	}
 
-	// c.Request.Body = io.NopCloser(bytes.NewBuffer(requestBody))
 	return nil
 }
 

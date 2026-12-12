@@ -20,7 +20,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"gorm.io/datatypes"
+	"github.com/shopspring/decimal"
 )
 
 type Quota struct {
@@ -33,8 +33,6 @@ type Quota struct {
 	backupGroupName              string
 	routingGroupSource           string
 	groupRatio                   float64
-	inputRatio                   float64
-	outputRatio                  float64
 	freezeRequestPricePolicy     bool
 	preConsumedQuota             int
 	userId                       int
@@ -45,31 +43,20 @@ type Quota struct {
 	PreconsumeTruthIndeterminate bool
 	preconsumeTokenApplied       bool
 
-	startTime                  time.Time
-	firstResponseTime          time.Time
-	requestDuration            time.Duration
-	requestFrozen              bool
-	extraBillingData           map[string]ExtraBillingData
-	affinityMeta               map[string]any
-	billingDiagnostics         map[string]bool
-	settlementModel            string
-	settlementPrice            *model.Price
-	settlementPriceVersion     int64
-	settlementGroupRatio       float64
-	settlementPolicyResolved   bool
-	settlementTier             string
-	settlementSpeed            string
-	settlementRuleResult       model.PriceRuleResult
-	settlementInputMultiplier  float64
-	settlementOutputMultiplier float64
-	settlementInputRatio       float64
-	settlementOutputRatio      float64
-	settlementTokenBilling     *tokenBillingDetails
-	requestContext             context.Context
-	tokenName                  string
-	sourceIP                   string
-	userAgent                  string
-	logProtocol                string
+	startTime              time.Time
+	firstResponseTime      time.Time
+	requestDuration        time.Duration
+	requestFrozen          bool
+	extraBillingData       map[string]ExtraBillingData
+	affinityMeta           map[string]any
+	billingDiagnostics     map[string]bool
+	settlementPolicy       *quotaPricePolicy
+	settlementTokenBilling *tokenBillingDetails
+	requestContext         context.Context
+	tokenName              string
+	sourceIP               string
+	userAgent              string
+	logProtocol            string
 }
 
 var (
@@ -244,10 +231,11 @@ func (q *Quota) preparePreConsumedQuota() error {
 		return err
 	}
 	q.preConsumedQuota = 0
+	inputRatio := q.price.GetInput() * q.groupRatio
 	if q.price.Type == model.TimesPriceType {
-		q.preConsumedQuota = saturatingTruncToInt(1000 * q.inputRatio)
+		q.preConsumedQuota = saturatingTruncToInt(1000 * inputRatio)
 	} else if q.groupRatio > 0 && (q.price.Input != 0 || q.price.Output != 0) {
-		q.preConsumedQuota = saturatingAddInt(saturatingTruncToInt(float64(q.promptTokens)*q.inputRatio), q.effectivePreConsumedQuotaBase())
+		q.preConsumedQuota = saturatingAddInt(saturatingTruncToInt(float64(q.promptTokens)*inputRatio), q.effectivePreConsumedQuotaBase())
 	}
 	if q.preConsumedQuota < 0 {
 		return errors.New("pre-consumed quota cannot be negative")
@@ -271,14 +259,12 @@ func (q *Quota) refreshCurrentRequestPrice() error {
 	if !ok {
 		return fmt.Errorf("no price policy matches model %q", q.modelName)
 	}
-	q.price = cloneQuotaPrice(*price)
+	q.price = *price
 	groupRatio, err := q.currentGroupRatio()
 	if err != nil {
 		return err
 	}
 	q.groupRatio = groupRatio
-	q.inputRatio = q.price.GetInput() * groupRatio
-	q.outputRatio = q.price.GetOutput() * groupRatio
 	return nil
 }
 
@@ -429,32 +415,6 @@ func detachQuotaContext(ctx context.Context) context.Context {
 	return context.WithoutCancel(ctx)
 }
 
-func cloneQuotaPrice(price model.Price) model.Price {
-	cloned := price
-	if price.ExtraRatios != nil {
-		raw := price.ExtraRatios.Data()
-		copied := make(map[string]float64, len(raw))
-		for key, value := range raw {
-			copied[key] = value
-		}
-		extraRatios := datatypes.NewJSONType(copied)
-		cloned.ExtraRatios = &extraRatios
-	}
-	if price.RateRules != nil {
-		rateRules := datatypes.NewJSONType(model.ClonePriceRateRules(price.RateRules.Data()))
-		cloned.RateRules = &rateRules
-	}
-	if price.ModelInfo != nil {
-		modelInfo := *price.ModelInfo
-		modelInfo.InputModalities = append([]string(nil), price.ModelInfo.InputModalities...)
-		modelInfo.OutputModalities = append([]string(nil), price.ModelInfo.OutputModalities...)
-		modelInfo.Tags = append([]string(nil), price.ModelInfo.Tags...)
-		modelInfo.SupportUrl = append([]string(nil), price.ModelInfo.SupportUrl...)
-		cloned.ModelInfo = &modelInfo
-	}
-	return cloned
-}
-
 func (q *Quota) SetLogProtocol(protocol string) {
 	if q == nil {
 		return
@@ -470,19 +430,23 @@ func logProtocolForStream(isStream bool) string {
 }
 
 func (q *Quota) GetLogMeta(usage *types.Usage) map[string]any {
-	price := &q.price
-	if q.settlementPrice != nil {
-		price = q.settlementPrice
+	policy := q.settlementPolicy
+	price, groupRatio := &q.price, q.groupRatio
+	if policy != nil {
+		price, groupRatio = &policy.price, policy.groupRatio
 	}
-	inputRatio := price.GetInput()
-	outputRatio := price.GetOutput()
-	if q.settlementPolicyResolved {
-		inputRatio = q.settlementInputRatio
-		outputRatio = q.settlementOutputRatio
-	}
-	groupRatio := q.groupRatio
-	if q.settlementPolicyResolved {
-		groupRatio = q.settlementGroupRatio
+	inputRatio, outputRatio := price.GetInput(), price.GetOutput()
+	inputMultiplier, outputMultiplier := 1.0, 1.0
+	if policy != nil && price.Type == model.TokensPriceType {
+		one := decimal.NewFromInt(1)
+		if !policy.rates.Input.Equal(one) {
+			inputRatio = tokenRateForLog(inputRatio, policy.rates.Input)
+			inputMultiplier = policy.rates.Input.InexactFloat64()
+		}
+		if !policy.rates.Output.Equal(one) {
+			outputRatio = tokenRateForLog(outputRatio, policy.rates.Output)
+			outputMultiplier = policy.rates.Output.InexactFloat64()
+		}
 	}
 	meta := map[string]any{
 		"group_name":           q.groupName,
@@ -502,8 +466,19 @@ func (q *Quota) GetLogMeta(usage *types.Usage) map[string]any {
 			q.addBillingDiagnostic("token_billing_rates_unrepresentable")
 		}
 	}
-	if q.settlementPriceVersion > 0 {
-		meta["price_version"] = q.settlementPriceVersion
+	if policy != nil {
+		if policy.version > 0 {
+			meta["price_version"] = policy.version
+		}
+		if policy.modelName != "" {
+			meta["billing_model"] = policy.modelName
+		}
+		if policy.speed != "" {
+			meta["effective_speed"] = policy.speed
+		}
+		meta["effective_service_tier"] = policy.serviceTier
+		meta["billing_input_multiplier"] = inputMultiplier
+		meta["billing_output_multiplier"] = outputMultiplier
 	}
 
 	if protocol := strings.TrimSpace(q.logProtocol); protocol != "" {
@@ -531,36 +506,34 @@ func (q *Quota) GetLogMeta(usage *types.Usage) map[string]any {
 	if q.extraBillingData != nil {
 		meta["extra_billing"] = q.extraBillingData
 	}
-	if q.settlementModel != "" {
-		meta["billing_model"] = q.settlementModel
-	}
-	if q.settlementSpeed != "" {
-		meta["effective_speed"] = q.settlementSpeed
-	}
-	if q.settlementTier != "" {
-		meta["effective_service_tier"] = q.settlementTier
-	}
-	if q.settlementPolicyResolved {
-		meta["billing_input_multiplier"] = q.settlementInputMultiplier
-	}
-	if q.settlementPolicyResolved {
-		meta["billing_output_multiplier"] = q.settlementOutputMultiplier
-	}
 	if q.settlementTokenBilling != nil {
-		effectiveExtras := make(map[string]float64)
+		details := *q.settlementTokenBilling
+		details.Rules = append([]billingRateRule{}, details.Rules...)
+		details.ExtraMultipliers = make(map[string]float64, len(model.ExtraKeyIsPrompt))
+		effectiveExtras := make(map[string]float64, len(model.ExtraKeyIsPrompt))
 		for key, prompt := range model.ExtraKeyIsPrompt {
-			base := price.GetOutput()
+			base, rate, multiplier := price.GetOutput(), outputRatio, outputMultiplier
 			if prompt {
-				base = price.GetInput()
+				base, rate, multiplier = price.GetInput(), inputRatio, inputMultiplier
 			}
-			rate := base * price.GetExtraRatio(key) * q.settlementRuleResult.For(key, prompt)
+			if key != config.UsageExtraInputAudioTranscription {
+				if override, ok := policy.rates.Extra[key]; ok {
+					multiplier = override.InexactFloat64()
+				}
+				details.ExtraMultipliers[key] = multiplier
+			}
+			ratio, ok := policy.extraTokenRatio(key, prompt)
+			if !ok {
+				continue
+			}
+			if !ratio.Equal(policy.rates.For("", prompt)) {
+				rate = tokenRateForLog(base, ratio)
+			}
 			if !math.IsNaN(rate) && !math.IsInf(rate, 0) {
 				effectiveExtras[key] = rate
 			}
 		}
 		meta["effective_extra_ratios"] = effectiveExtras
-		details := *q.settlementTokenBilling
-		details.Rules = append([]billingRateRule{}, details.Rules...)
 		meta["token_billing"] = details
 	}
 	if len(q.billingDiagnostics) > 0 {
@@ -580,6 +553,13 @@ func (q *Quota) GetLogMeta(usage *types.Usage) map[string]any {
 	// Display-only trade-off: keep user-agent in JSON metadata until query use cases justify a dedicated column.
 	meta = utils.AppendUserAgentMetadata(meta, q.userAgent)
 	return meta
+}
+
+func tokenRateForLog(base float64, multiplier decimal.Decimal) float64 {
+	if base == 0 || math.IsNaN(base) || math.IsInf(base, 0) {
+		return base
+	}
+	return decimal.NewFromFloat(base).Mul(multiplier).InexactFloat64()
 }
 
 func (q *Quota) getLogMetaForSettlement(usage *types.Usage, isStream bool) map[string]any {
@@ -604,16 +584,14 @@ func (q *Quota) getRequestTime() int {
 }
 
 type quotaPricePolicy struct {
-	price            model.Price
-	modelName        string
-	serviceTier      string
-	inputMultiplier  float64
-	outputMultiplier float64
-	missing          bool
-	version          int64
-	groupRatio       float64
-	rates            model.PriceRuleResult
-	ruleStatus       PriceComponentStatus
+	price       model.Price
+	modelName   string
+	serviceTier string
+	speed       string
+	missing     bool
+	version     int64
+	groupRatio  float64
+	rates       model.PriceRuleResult
 }
 
 func (q *Quota) addBillingDiagnostic(diagnostic string) {
@@ -642,14 +620,11 @@ func (q *Quota) clearCurrentPolicyDiagnostics() {
 	}
 }
 
-func (q *Quota) resolveQuotaPricePolicy(actualModel, serviceTier string, usage *types.Usage) quotaPricePolicy {
+func (q *Quota) resolveQuotaPricePolicy(actualModel, serviceTier string) *quotaPricePolicy {
 	q.clearCurrentPolicyDiagnostics()
-	q.settlementTokenBilling = nil
-	policy := quotaPricePolicy{
-		modelName:        q.modelName,
-		serviceTier:      strings.ToLower(strings.TrimSpace(serviceTier)),
-		inputMultiplier:  1,
-		outputMultiplier: 1,
+	policy := &quotaPricePolicy{
+		modelName:   q.modelName,
+		serviceTier: strings.ToLower(strings.TrimSpace(serviceTier)),
 	}
 	if groupRatio, err := q.currentGroupRatio(); err == nil {
 		policy.groupRatio = groupRatio
@@ -661,16 +636,13 @@ func (q *Quota) resolveQuotaPricePolicy(actualModel, serviceTier string, usage *
 	if model.PricingInstance != nil {
 		prices, version := model.PricingInstance.FindPricesWithVersion(q.modelName, actualModel)
 		policy.version = version
-		if requestPrice, ok := prices[q.modelName]; ok {
-			policy.price = cloneQuotaPrice(requestPrice)
-		}
+		policy.price = prices[q.modelName]
 		if !q.freezeRequestPricePolicy && actualModel != "" {
 			if actualPrice, ok := prices[actualModel]; !ok {
 				q.addBillingDiagnostic("billing_actual_model_price_missing")
 			} else if policy.price.Model == "" || actualPrice.Type == policy.price.Type {
-				policy.price = cloneQuotaPrice(actualPrice)
+				policy.price = actualPrice
 				policy.modelName = actualModel
-				policy.version = version
 			} else {
 				q.addBillingDiagnostic("billing_model_price_type_mismatch")
 			}
@@ -682,103 +654,76 @@ func (q *Quota) resolveQuotaPricePolicy(actualModel, serviceTier string, usage *
 		q.addBillingDiagnostic("price_policy_missing_at_settlement")
 	}
 
-	return q.applyRateRules(policy, usage)
+	return policy
 }
 
-func (q *Quota) applyRateRules(policy quotaPricePolicy, usage *types.Usage) quotaPricePolicy {
-	// rate_rules multiply token rates. A times price is already the complete
-	// per-call amount, independent of token count, service tier, and context size.
+func (q *Quota) applyRateRules(policy *quotaPricePolicy, usage *types.Usage) {
+	q.settlementPolicy = policy
+	q.settlementTokenBilling = nil
+	// 按次价已包含每次调用的全部费用，不应用 Token 倍率。
 	if policy.price.Type == model.TokensPriceType {
-		q.settlementTokenBilling = &tokenBillingDetails{
-			UnitsIncludeRules: true,
-			BaseInputRatio:    policy.price.GetInput(),
-			BaseOutputRatio:   policy.price.GetOutput(),
-			Rules:             make([]billingRateRule, 0, 2),
-		}
-		facts := model.PriceRuleFacts{ServiceTier: policy.serviceTier, Speed: usage.Speed, SpeedConflict: usage.SpeedConflict, StartedAt: q.startTime}
+		policy.speed = usage.Speed
+		facts := model.PriceRuleFacts{ServiceTier: policy.serviceTier, Speed: policy.speed, SpeedConflict: usage.SpeedConflict, StartedAt: q.startTime}
 		if usage.HasProviderBaseUsage() {
 			inputTokens := usage.PromptTokens
 			facts.InputTokens = &inputTokens
 		}
 		policy.rates = policy.price.EffectiveRateRules().Evaluate(facts)
-		policy.inputMultiplier = policy.rates.Input
-		policy.outputMultiplier = policy.rates.Output
-		if policy.rates.Missing {
-			policy.ruleStatus = PriceComponentMissingEvidence
-		}
-		if policy.rates.Conflict {
-			policy.ruleStatus = PriceComponentConflictingEvidence
-		}
 		for _, diagnostic := range policy.rates.Diagnostics {
 			q.addBillingDiagnostic(diagnostic)
 		}
-		q.settlementTokenBilling.Rules = policy.rates.Matches
-		q.settlementTokenBilling.Facts = facts
-		q.settlementTokenBilling.ExtraMultipliers = policy.rates.Extra
-		q.settlementRuleResult = policy.rates
-		q.settlementSpeed = usage.Speed
-
+		q.settlementTokenBilling = &tokenBillingDetails{
+			UnitsIncludeRules: true,
+			BaseInputRatio:    policy.price.GetInput(),
+			BaseOutputRatio:   policy.price.GetOutput(),
+			Rules:             policy.rates.Matches,
+			Facts:             facts,
+		}
 	}
-
-	q.settlementModel = policy.modelName
-	settlementPrice := cloneQuotaPrice(policy.price)
-	q.settlementPrice = &settlementPrice
-	q.settlementPriceVersion = policy.version
-	q.settlementGroupRatio = policy.groupRatio
-	q.settlementPolicyResolved = true
-	q.settlementTier = policy.serviceTier
-	if q.settlementTier == "" || q.settlementTier == "auto" {
-		q.settlementTier = "default"
+	if policy.serviceTier == "" || policy.serviceTier == "auto" {
+		policy.serviceTier = "default"
 	}
-	q.settlementInputMultiplier = policy.inputMultiplier
-	q.settlementOutputMultiplier = policy.outputMultiplier
-	q.settlementInputRatio = policy.price.GetInput() * policy.inputMultiplier
-	q.settlementOutputRatio = policy.price.GetOutput() * policy.outputMultiplier
-	return policy
 }
 
-func (q *Quota) getTotalQuotaWithPolicyUnits(policy quotaPricePolicy, promptTokenUnits, completionTokenUnits float64, extraBilling map[string]types.ExtraBilling) (quota int) {
-	inputRatio := policy.price.GetInput() * policy.groupRatio
-	outputRatio := policy.price.GetOutput() * policy.groupRatio
+func (policy *quotaPricePolicy) operationQuota() int {
+	return saturatingCeilToInt(1000 * (policy.price.GetInput() * policy.groupRatio))
+}
+
+// 从已选定的倍率到最终额度都用十进制计算。逐项浮点相加会让 map 遍历顺序影响向上取整。
+func (q *Quota) tokenQuota(usage *types.Usage, policy *quotaPricePolicy, adjustment tokenPartitionAdjustment) (int, bool) {
 	if policy.price.Type == model.TimesPriceType {
-		quota = saturatingCeilToInt(1000 * inputRatio)
-	} else {
-		inputAmount, outputAmount := 0.0, 0.0
-		if inputRatio != 0 {
-			inputAmount = promptTokenUnits * inputRatio
+		return policy.operationQuota(), true
+	}
+	inputPrice, outputPrice := policy.price.GetInput(), policy.price.GetOutput()
+	if math.IsNaN(inputPrice) || math.IsInf(inputPrice, 0) || math.IsNaN(outputPrice) || math.IsInf(outputPrice, 0) {
+		return 0, false
+	}
+	prompt, ok := policy.weightedTokenUnits(usage, true, adjustment.prompt)
+	if !ok {
+		return 0, false
+	}
+	completion, ok := policy.weightedTokenUnits(usage, false, adjustment.completion)
+	if !ok {
+		return 0, false
+	}
+	if details := q.settlementTokenBilling; details != nil {
+		details.InputUnits = prompt.InexactFloat64()
+		details.OutputUnits = completion.InexactFloat64()
+		if math.IsInf(details.InputUnits, 0) || math.IsInf(details.OutputUnits, 0) {
+			q.settlementTokenBilling = nil
+			q.addBillingDiagnostic("token_billing_units_unrepresentable")
 		}
-		if outputRatio != 0 {
-			outputAmount = completionTokenUnits * outputRatio
-		}
-		quota = saturatingCeilToInt(inputAmount + outputAmount)
 	}
-
-	q.getExtraBillingDataForModel(extraBilling, policy.modelName)
-	extraBillingQuota := 0
-	if q.extraBillingData != nil {
-		for _, value := range q.extraBillingData {
-			extraBillingQuota += int(math.Ceil(
-				float64(value.Price)*q.effectiveQuotaPerUnit(),
-			)) * value.CallCount
-		}
+	input := prompt.Mul(decimal.NewFromFloat(inputPrice))
+	output := completion.Mul(decimal.NewFromFloat(outputPrice))
+	charge := input.Add(output).Mul(decimal.NewFromFloat(policy.groupRatio)).Ceil()
+	if charge.GreaterThan(decimal.NewFromInt(math.MaxInt)) {
+		return math.MaxInt, true
 	}
-
-	if extraBillingQuota > 0 {
-		quota = saturatingAddInt(quota, saturatingCeilToInt(
-			float64(extraBillingQuota)*policy.groupRatio,
-		))
+	if charge.IsZero() && policy.hasTokenBasePrice(true) && (prompt.IsPositive() || completion.IsPositive()) {
+		return 1, true
 	}
-
-	if inputRatio != 0 && quota <= 0 && (promptTokenUnits > 0 || completionTokenUnits > 0) {
-		quota = 1
-	}
-	if policy.price.Type == model.TokensPriceType && promptTokenUnits == 0 && completionTokenUnits == 0 && extraBillingQuota == 0 {
-		// in this case, must be some error happened
-		// we cannot just return, because we may have to return the pre-consumed quota
-		quota = 0
-	}
-
-	return quota
+	return int(charge.IntPart()), true
 }
 
 func saturatingCeilToInt(value float64) int {
@@ -823,49 +768,47 @@ func saturatingAddInt(left, right int) int {
 	return left + right
 }
 
-func weightedTokenUnits(baseTokens int, extraTokens map[string]int, extraUsageUnits map[string]float64, independentUnits map[string]bool, policy quotaPricePolicy, prompt bool) float64 {
-	side := policy.inputMultiplier
-	if !prompt {
-		side = policy.outputMultiplier
+func (policy *quotaPricePolicy) extraTokenRatio(key string, prompt bool) (decimal.Decimal, bool) {
+	ratio := policy.price.GetExtraRatio(key)
+	if math.IsNaN(ratio) || math.IsInf(ratio, 0) || ratio < 0 {
+		return decimal.Zero, false
 	}
-	units := float64(baseTokens) * side
-	for key, value := range extraTokens {
+	multiplier := policy.rates.For(key, prompt)
+	if ratio == 1 {
+		return multiplier, true
+	}
+	return decimal.NewFromFloat(ratio).Mul(multiplier), true
+}
+
+func (policy *quotaPricePolicy) weightedTokenUnits(usage *types.Usage, prompt bool, adjustment decimal.Decimal) (decimal.Decimal, bool) {
+	base := usage.PromptTokens
+	if !prompt {
+		base = usage.CompletionTokens
+	}
+	side := policy.rates.For("", prompt)
+	units := decimal.NewFromInt(int64(base)).Mul(side).Add(adjustment)
+	for key, value := range usage.ExtraTokens {
 		if model.GetExtraPriceIsPrompt(key) != prompt || value <= 0 {
 			continue
 		}
-		ratio := policy.price.GetExtraRatio(key) * policy.rates.For(key, prompt)
-		if math.IsInf(ratio, 1) {
-			return math.Inf(1)
+		ratio, ok := policy.extraTokenRatio(key, prompt)
+		if !ok {
+			return decimal.Zero, false
 		}
-		if math.IsNaN(ratio) || ratio < 0 {
-			return math.NaN()
-		}
-		units += float64(value) * (ratio - side)
+		// 分区数量已在总量中，只调整与基础倍率的差额。
+		units = units.Add(decimal.NewFromInt(int64(value)).Mul(ratio.Sub(side)))
 	}
-	for key, value := range extraUsageUnits {
-		if independentUnits[key] {
+	for key, value := range usage.ExtraUsageUnits {
+		if usage.ProviderIndependentUsageUnits[key] || model.GetExtraPriceIsPrompt(key) != prompt || value <= 0 {
 			continue
 		}
-		if model.GetExtraPriceIsPrompt(key) != prompt || value <= 0 || math.IsNaN(value) || math.IsInf(value, 0) {
-			continue
+		ratio, ok := policy.extraTokenRatio(key, prompt)
+		if !ok {
+			return decimal.Zero, false
 		}
-		ratio := policy.price.GetExtraRatio(key) * policy.rates.For(key, prompt)
-		if math.IsInf(ratio, 1) {
-			return math.Inf(1)
-		}
-		if math.IsNaN(ratio) || ratio < 0 {
-			return math.NaN()
-		}
-		// Extra usage units are not already present in the base token bucket.
-		units += value * ratio
+		units = units.Add(decimal.NewFromFloat(value).Mul(ratio))
 	}
-	return units
-}
-
-func (q *Quota) getComputeTokenUnitsByUsageWithPrice(usage *types.Usage, policy quotaPricePolicy, partitionAdjustment tokenPartitionAdjustment) (float64, float64) {
-	extraTokens := usage.GetExtraTokens()
-	return weightedTokenUnits(usage.PromptTokens, extraTokens, usage.ExtraUsageUnits, usage.ProviderIndependentUsageUnits, policy, true) + partitionAdjustment.prompt,
-		weightedTokenUnits(usage.CompletionTokens, extraTokens, usage.ExtraUsageUnits, usage.ProviderIndependentUsageUnits, policy, false) + partitionAdjustment.completion
+	return units, !units.IsNegative()
 }
 
 func (q *Quota) GetFirstResponseTime() int64 {
@@ -907,34 +850,4 @@ type ExtraBillingData struct {
 	Type        string  `json:"type"`
 	CallCount   int     `json:"call_count"`
 	Price       float64 `json:"price"`
-}
-
-func (q *Quota) getExtraBillingDataForModel(extraBilling map[string]types.ExtraBilling, modelName string) {
-	if len(extraBilling) == 0 {
-		q.extraBillingData = nil
-		return
-	}
-
-	extraBillingData := make(map[string]ExtraBillingData)
-	for billingKey, value := range extraBilling {
-		serviceType := types.ResolveExtraBillingServiceType(billingKey, value)
-		billingType := types.ResolveExtraBillingType(billingKey, value)
-		price, diagnostic := getDefaultExtraServicePriceDecision(serviceType, modelName, billingType)
-		if diagnostic != "" {
-			q.addBillingDiagnostic(diagnostic)
-		}
-		extraBillingData[billingKey] = ExtraBillingData{
-			ServiceType: serviceType,
-			Type:        billingType,
-			CallCount:   value.CallCount,
-			Price:       price,
-		}
-	}
-
-	if len(extraBillingData) == 0 {
-		q.extraBillingData = nil
-		return
-	}
-
-	q.extraBillingData = extraBillingData
 }

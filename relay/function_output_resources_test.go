@@ -9,14 +9,19 @@ import (
 	"one-api/relay/relay_util"
 )
 
-func TestResourceRequestFunctionOutputAuthorization(t *testing.T) {
+func TestResourceRequestToolOutputAuthorization(t *testing.T) {
 	setupRelayTestDB(t, &model.ResourceOwner{})
 	seedRequestResource(t, "file", "file_owned", 1, 7)
 	seedRequestResource(t, "file", "file_other", 2, 7)
-	for _, kind := range []string{"input_file", "input_image"} {
+	for _, tc := range []struct{ output, part string }{
+		{"function_call_output", "input_file"},
+		{"function_call_output", "input_image"},
+		{"custom_tool_call_output", "input_file"},
+		{"custom_tool_call_output", "input_image"},
+	} {
 		for _, id := range []string{"file_owned", "file_other", "file_unknown"} {
-			t.Run(kind+"/"+id, func(t *testing.T) {
-				raw := []byte(fmt.Sprintf(`{ "model":"gpt-5", "input":[{"type":"function_call_output","call_id":"call_1","output":[{"type":%q,"file_id":%q,"future":1e0}]}] }`, kind, id))
+			t.Run(tc.output+"/"+tc.part+"/"+id, func(t *testing.T) {
+				raw := []byte(fmt.Sprintf(`{ "model":"gpt-5", "input":[{"type":%q,"call_id":"call_1","output":[{"type":%q,"file_id":%q,"future":1e0}]}] }`, tc.output, tc.part, id))
 				original := bytes.Clone(raw)
 				c := resourceRequestContext(raw, 1)
 				err := prepareResourceRequest(c, raw, "responses")

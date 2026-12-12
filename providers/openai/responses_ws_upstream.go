@@ -24,11 +24,9 @@ type openAIResponsesWSAdapter struct {
 }
 
 type openAIResponsesWSToolObservation struct {
-	searchServiceType  string
-	searchType         string
-	responseModel      string
-	serviceTier        string
-	toolBillingTracker commonresponses.ToolBillingStreamTracker
+	responseModel string
+	serviceTier   string
+	search        commonresponses.SearchUsageTracker
 }
 
 func (p *OpenAIProvider) OpenResponsesWS(ctx context.Context, req *responsesws.OpenRequest) (responsesws.Upstream, *types.OpenAIErrorWithStatusCode) {
@@ -129,7 +127,7 @@ func (a *openAIResponsesWSAdapter) HandleProviderFrame(_ context.Context, frame 
 		return responsesws.ProviderFrameResult{EmitFrame: &out, Origin: responsesws.RecvDetailOriginProviderFrame}
 	}
 	// 计费观察失败不会改变安全原帧的交付。
-	usage, _ := a.acceptedProviderUsage(envelope.EventID, payload)
+	usage := a.acceptedProviderUsage(envelope.EventID, payload)
 
 	out := responsesws.NewTextFrame(append([]byte(nil), payload...))
 	return responsesws.ProviderFrameResult{
@@ -171,27 +169,30 @@ func sanitizeOpenAIResponsesWSSession(payload, sessionRaw []byte) ([]byte, error
 // boundary.  Token snapshots keep the existing terminal path.  A completed
 // web_search_call is emitted as an independent delta because it is valid
 // provider billing evidence even when the overall response has no usage.
-func (a *openAIResponsesWSAdapter) acceptedProviderUsage(providerEventID string, payload []byte) (*types.UsageEvent, error) {
-	if a == nil {
-		return openAIResponsesWSEventUsage(providerEventID, payload), nil
-	}
+func (a *openAIResponsesWSAdapter) acceptedProviderUsage(providerEventID string, payload []byte) *types.UsageEvent {
 	event, ok := commonresponses.ParseStreamUsageEvent(payload)
 	if !ok {
-		return nil, nil
+		return nil
+	}
+	if a == nil {
+		return openAIResponsesWSEventUsage(providerEventID, event)
 	}
 
 	responseID := responsesws.ProviderResponseID(payload)
 	if responseID == "" || len(responseID) > 1024 {
-		return nil, nil
+		return nil
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	state := a.responses[responseID]
+	var usage *types.UsageEvent
+	var observed types.Usage
+	var trackingErr error
 	switch event.Type {
-	case "response.created":
+	case "response.created", "response.queued", "response.in_progress":
 		if state == nil {
-			if len(a.responses) >= openAIResponsesWSMaxTrackedResponses {
-				return nil, nil
+			if event.Type != "response.created" || len(a.responses) >= openAIResponsesWSMaxTrackedResponses {
+				return nil
 			}
 			if a.responses == nil {
 				a.responses = make(map[string]*openAIResponsesWSToolObservation)
@@ -199,13 +200,7 @@ func (a *openAIResponsesWSAdapter) acceptedProviderUsage(providerEventID string,
 			state = &openAIResponsesWSToolObservation{}
 			a.responses[responseID] = state
 		}
-		service, search := commonresponses.ResponsesSearchBilling(event.Response)
-		if state.searchServiceType == "" {
-			state.searchServiceType = service
-		}
-		if state.searchType == "" {
-			state.searchType = search
-		}
+		state.search.ObserveTools(event.Response)
 		if event.Response != nil {
 			if state.responseModel == "" {
 				state.responseModel = strings.TrimSpace(event.Response.Model)
@@ -214,55 +209,46 @@ func (a *openAIResponsesWSAdapter) acceptedProviderUsage(providerEventID string,
 				state.serviceTier = strings.TrimSpace(event.Response.ServiceTier)
 			}
 		}
-		return nil, nil
+		return nil
 	case "response.output_item.done":
-		if state == nil || event.Item == nil || event.Item.Type != types.InputTypeWebSearchCall {
-			return nil, nil
+		if state == nil {
+			return nil
 		}
-		observed := &types.Usage{}
-		if err := commonresponses.ApplyResponsesStreamOutputItemBillingWithToolTracker(
-			observed,
-			event.Type,
-			event.Item,
-			event.ItemID,
-			event.OutputIndex,
-			state.searchServiceType,
-			state.searchType,
-			&state.toolBillingTracker,
-		); err != nil {
-			service := state.searchServiceType
-			if service == "" {
-				service = types.APIToolTypeWebSearchPreview
-			}
-			if fatal := commonresponses.ObserveBillingFailure(observed, service, err); fatal != nil {
-				observed.AddBillingDiagnostic(commonresponses.ResponsesStreamTrackingFailureCode(fatal))
-			}
+		trackingErr = state.search.ObserveDone(&observed, event.Item, event.ItemID, event.OutputIndex)
+	case "response.completed", "response.failed", "response.incomplete":
+		delete(a.responses, responseID)
+		usage = openAIResponsesWSEventUsage(providerEventID, event)
+		if state == nil {
+			return usage
 		}
-		if len(observed.ExtraBilling) == 0 && len(observed.BillingDiagnostics) == 0 {
-			return nil, nil
-		}
-		return &types.UsageEvent{
-			ProviderEventID:      providerEventID,
-			ResponseID:           responseID,
-			ResponseModel:        state.responseModel,
-			ServiceTier:          state.serviceTier,
-			ItemID:               event.ItemID,
-			ExtraBilling:         observed.ExtraBilling,
-			BillingDiagnostics:   observed.BillingDiagnostics,
-			ProviderExtraBilling: observed.ProviderExtraBilling,
-		}, nil
+		trackingErr = state.search.ObserveTerminal(&observed, event.Response)
 	default:
-		switch event.Type {
-		case "response.completed", "response.failed", "response.incomplete", "response.cancelled":
-			delete(a.responses, responseID)
-		}
-		return openAIResponsesWSEventUsage(providerEventID, payload), nil
+		return nil
 	}
+	if trackingErr != nil {
+		observed.AddBillingDiagnostic(commonresponses.ResponsesStreamTrackingFailureCode(trackingErr))
+	}
+	if len(observed.ExtraBilling) == 0 && len(observed.BillingDiagnostics) == 0 {
+		return usage
+	}
+	if usage == nil {
+		usage = &types.UsageEvent{
+			ProviderEventID: providerEventID,
+			ResponseID:      responseID,
+			ResponseModel:   state.responseModel,
+			ServiceTier:     state.serviceTier,
+			ItemID:          event.ItemID,
+		}
+	}
+	observed.MergeBillingDiagnostics(usage.BillingDiagnostics)
+	usage.BillingDiagnostics = observed.BillingDiagnostics
+	usage.ExtraBilling = observed.ExtraBilling
+	usage.ProviderExtraBilling = observed.ProviderExtraBilling
+	return usage
 }
 
-func openAIResponsesWSEventUsage(providerEventID string, payload []byte) *types.UsageEvent {
-	event, ok := commonresponses.ParseStreamUsageEvent(payload)
-	if !ok || event.Response == nil || event.Response.Usage == nil {
+func openAIResponsesWSEventUsage(providerEventID string, event commonresponses.StreamUsageEvent) *types.UsageEvent {
+	if !commonresponses.IsTerminalEventType(event.Type) || event.Response == nil || event.Response.Usage == nil {
 		return nil
 	}
 	event.Response.Usage.MarkProviderReported()
@@ -285,6 +271,7 @@ func openAIResponsesWSEventUsage(providerEventID string, payload []byte) *types.
 		ServiceTier:           strings.TrimSpace(event.Response.ServiceTier),
 		ExtraTokens:           usage.GetExtraTokens(),
 		ProviderTokenEvidence: usage.HasProviderUsage(),
+		ProviderTokenConflict: usage.ProviderTokenConflict,
 		AttributionConflict:   usage.AttributionConflict,
 		BillingDiagnostics:    usage.BillingDiagnostics,
 	}

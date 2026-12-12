@@ -19,6 +19,7 @@ type Usage struct {
 	ExtraTokens            map[string]int          `json:"-"`
 	ExtraUsageUnits        map[string]float64      `json:"-"`
 	ExtraBilling           map[string]ExtraBilling `json:"-"`
+	ResponsesSearch        ResponsesSearchEvidence `json:"-"`
 	BillingDiagnostics     map[string]bool         `json:"-"`
 	ResponseModel          string                  `json:"-"`
 	ServiceTier            string                  `json:"-"`
@@ -577,7 +578,12 @@ func fillExtraTokensFromDetails(extraTokens map[string]int, input PromptTokensDe
 	// and only fill missing keys; this preserves explicit adapter values.
 	fillMissingPositiveExtraToken(extraTokens, config.UsageExtraCache, input.CachedTokens)
 	fillMissingPositiveExtraToken(extraTokens, config.UsageExtraCacheReadInputTokens, input.CacheReadInputTokens)
-	fillMissingPositiveExtraToken(extraTokens, config.UsageExtraCacheWrite, input.CacheWriteTokens)
+	// Responses 的公共详情保留总写入数，计价时不能再补回已拆分的总量。
+	_, shortWrite := extraTokens[config.UsageExtraTTL30mTokens]
+	_, longWrite := extraTokens[config.UsageExtraTTL12hTokens]
+	if !shortWrite && !longWrite {
+		fillMissingPositiveExtraToken(extraTokens, config.UsageExtraCacheWrite, input.CacheWriteTokens)
+	}
 	fillMissingPositiveExtraToken(extraTokens, config.UsageExtraInputAudio, input.AudioTokens)
 	fillMissingPositiveExtraToken(extraTokens, config.UsageExtraInputTextTokens, input.TextTokens)
 	fillMissingPositiveExtraToken(extraTokens, config.UsageExtraCacheCreationInputTokens, input.CacheCreationInputTokens)

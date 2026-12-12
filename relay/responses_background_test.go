@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	"one-api/common"
@@ -131,27 +133,139 @@ func TestBackgroundResponsesCreatePollUsesOneTaskAndPreservesBody(t *testing.T) 
 	}
 }
 
-func TestBackgroundResponsesSSEAcceptsBeforeIDDeliveryAndKeepsExtensions(t *testing.T) {
-	wire := "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_stream_bg\",\"status\":\"queued\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_stream_bg\",\"status\":\"completed\"}}\n\nevent: future\ndata: {\"value\":1}\n\n"
+func TestBackgroundStreamDeliversErrorsWithoutRegisteringDiagnostics(t *testing.T) {
+	const created = "data: " + `{"type":"response.created","response":{"id":"resp_real","status":"queued"}}` + "\n\n"
+	const diagnostic = "data: " + `{"type":"error","code":"rate_limit_exceeded","message":"later","response":{"id":"req_diagnostic","status":429}}` + "\n\n"
+	for _, tc := range []struct {
+		name, wire string
+		accepted   bool
+	}{
+		{"named", "event: error\r\ndata: " + `{"code":"rate_limit_exceeded","message":"later","future":1e999}` + "\r\n\r\n", false},
+		{"envelope", "data: " + `{"error":{"code":"rate_limit_exceeded","message":"later"}}` + "\n\n", false},
+		{"diagnostic", diagnostic, false},
+		{"after creation", requester.SSEUTF8BOM + created + diagnostic, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			r, rec := backgroundFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, tc.wire)
+			}, `{"model":"gpt-5","background":true,"stream":true,"store":false,"input":"hello"}`)
+			apiErr, done := RelayHandler(r)
+			waitBackgroundObserver(t, r.c)
+			require.True(t, done)
+			require.EqualValues(t, 1, calls.Load())
+			require.Equal(t, tc.wire, rec.Body.String())
+			require.NotNil(t, apiErr)
+			require.Equal(t, "rate_limit_exceeded", apiErr.Code)
+			require.True(t, r.c.GetBool(responsesStreamErrorAlreadyRenderedContextKey))
+			_, err := model.GetResponseOwner(context.Background(), "req_diagnostic", 1)
+			require.ErrorIs(t, err, model.ErrResponseOwnerNotFound)
+			var task model.Task
+			require.NoError(t, model.DB.First(&task).Error)
+			if tc.accepted {
+				require.Equal(t, model.TaskProviderStateAccepted, task.ProviderState)
+				require.Equal(t, "resp_real", model.TaskProviderID(&task))
+			} else {
+				require.Equal(t, model.TaskProviderStateClosed, task.ProviderState)
+			}
+		})
+	}
+}
+
+func TestBackgroundStreamAcceptsLargeCreatedEvent(t *testing.T) {
+	wire := ": ready\n\ndata: " + `{"type":"response.created","response":{"id":"resp_large","status":"queued","instructions":"` +
+		strings.Repeat("a", storedResponsesStreamBarrierMaxBytes) + `"}}` + "\n\n"
 	r, rec := backgroundFixture(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, wire)
 	}, `{"model":"gpt-5","background":true,"stream":true,"store":false,"input":"hello"}`)
 	apiErr, done := RelayHandler(r)
-	if apiErr != nil || !done {
-		t.Fatalf("stream error=%+v done=%v wire=%s", apiErr, done, rec.Body.String())
-	}
+	require.Nil(t, apiErr)
+	require.True(t, done)
 	if rec.Body.String() != wire {
-		t.Fatalf("wire mismatch: %q", rec.Body.String())
+		t.Fatalf("首帧交付不完整，收到 %d 字节，预期 %d", rec.Body.Len(), len(wire))
 	}
 	waitBackgroundObserver(t, r.c)
-	owner, err := model.GetResponseOwner(context.Background(), "resp_stream_bg", 1)
-	if err != nil || owner.TaskOwnerID == nil {
-		t.Fatalf("owner=%+v err=%v", owner, err)
-	}
+	owner, err := model.GetResponseOwner(context.Background(), "resp_large", 1)
+	require.NoError(t, err)
+	require.NotNil(t, owner.TaskOwnerID)
 	task, err := model.GetBackgroundResponseTask(context.Background(), *owner.TaskOwnerID)
-	if err != nil || task.ProviderState != model.TaskProviderStateClosed {
-		t.Fatalf("task=%+v err=%v", task, err)
+	require.NoError(t, err)
+	require.Equal(t, model.TaskProviderStateAccepted, task.ProviderState)
+}
+
+func TestBackgroundStreamSettlesBeforeEOFAndDeliversTrailingEvents(t *testing.T) {
+	const terminal = "data: " + `{"type":"response.created","response":{"id":"resp_stream_bg","status":"queued"}}` + "\n\n" +
+		"data: " + `{"type":"response.completed","response":{"id":"resp_stream_bg","status":"completed","usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}` + "\n\n"
+	const tail = "event: future\ndata: {\"value\":1}\n\n"
+	release := make(chan struct{})
+	r, rec := backgroundFixture(t, func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, terminal)
+		w.(http.Flusher).Flush()
+		select {
+		case <-release:
+			_, _ = io.WriteString(w, tail)
+		case <-req.Context().Done():
+		}
+	}, `{"model":"gpt-5","background":true,"stream":true,"store":false,"input":"hello"}`)
+	model.PricingInstance.Prices["gpt-5"] = &model.Price{Model: "gpt-5", Type: model.TokensPriceType, Input: 1, Output: 1}
+	finished := make(chan *types.OpenAIErrorWithStatusCode, 1)
+	go func() {
+		apiErr, _ := RelayHandler(r)
+		finished <- apiErr
+	}()
+	assert.Eventually(t, func() bool {
+		var count int64
+		err := model.DB.Model(&model.Task{}).Where("task_id = ? AND settlement_decision = ?", "resp_stream_bg", "confirm").Count(&count).Error
+		return err == nil && count == 1
+	}, 3*time.Second, 10*time.Millisecond)
+	close(release)
+	require.Nil(t, <-finished)
+	require.Equal(t, terminal+tail, rec.Body.String())
+}
+
+func TestBackgroundTerminalInheritsConfirmedStreamID(t *testing.T) {
+	const created = "data: " + `{"type":"response.created","response":{"id":"resp_inherited","status":"queued"}}` + "\n\n"
+	for _, tc := range []struct {
+		name, fields string
+		accept       bool
+	}{
+		{"omitted", `"response":{`, true},
+		{"matching", `"response_id":"resp_inherited","response":{`, true},
+		{"foreign", `"response_id":"resp_other","response":{`, false},
+		{"malformed", `"response":{"id":3,`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire := created + "data: " + `{"type":"response.completed",` + tc.fields + `"status":"completed","tool_usage":{"web_search":{"num_requests":2}}}}` + "\n\n"
+			r, rec := backgroundFixture(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, wire)
+			}, `{"model":"gpt-5","background":true,"stream":true,"store":false,"input":"hello"}`)
+			if apiErr, _ := RelayHandler(r); apiErr != nil || rec.Body.String() != wire {
+				t.Fatalf("delivery changed: %v %s", apiErr, rec.Body.String())
+			}
+			waitBackgroundObserver(t, r.c)
+			owner, err := model.GetResponseOwner(context.Background(), "resp_inherited", 1)
+			if err != nil || owner.TaskOwnerID == nil {
+				t.Fatal(err)
+			}
+			task, err := model.GetBackgroundResponseTask(context.Background(), *owner.TaskOwnerID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tc.accept {
+				if task.ProviderState != model.TaskProviderStateAccepted || task.ChargedQuota != nil {
+					t.Fatalf("无效身份不能提前结算 %+v", task)
+				}
+				return
+			}
+			if task.ProviderState != model.TaskProviderStateClosed || task.ChargedQuota == nil || *task.ChargedQuota != 10000 {
+				t.Fatalf("terminal evidence lost: task=%+v", task)
+			}
+		})
 	}
 }
 
@@ -198,7 +312,7 @@ func TestBackgroundEvidenceRoundTripRetainsTrustAndNoOutput(t *testing.T) {
 	}
 	response.Usage.MarkProviderReported()
 	usage := response.Usage.ToOpenAIUsage()
-	data := backgroundResponseData{Model: "gpt-5", Group: "default", Evidence: captureBackgroundUsage(response.ID, usage)}
+	data := backgroundResponseData{Model: "gpt-5", Group: "default", Evidence: captureUsageEvidence(response.ID, usage)}
 	raw, err := encodeBackgroundTaskData(data)
 	if err != nil {
 		t.Fatal(err)
@@ -251,9 +365,11 @@ func TestBackgroundEmptyLateObservationPreservesDurableEvidence(t *testing.T) {
 	response := &types.OpenAIResponsesResponses{}
 	_ = response.DecodeCapturedProviderJSON([]byte(`{"id":"resp_evidence","status":"in_progress","usage":{"input_tokens":3,"output_tokens":4,"total_tokens":7}}`))
 	observeBackgroundTask(context.Background(), task, response, nil)
-	// Same stream holds an older in-memory snapshot; a current-version refresh
-	// must not authorize erasing provider counters already saved by the poller.
-	observeBackgroundTask(context.Background(), task, &types.OpenAIResponsesResponses{ID: "resp_evidence", Status: "queued"}, &types.Usage{})
+	// 队列只携带新证据。消费时读取最新 Task，保留轮询已经写入的用量。
+	sink := newBackgroundObservationSink(context.Background(), task.OwnerID)
+	sink.Submit(&types.OpenAIResponsesResponses{ID: "resp_evidence", Status: "queued"}, &types.Usage{})
+	sink.Close()
+	<-sink.done
 	stored, err := model.GetBackgroundResponseTask(context.Background(), task.OwnerID)
 	if err != nil {
 		t.Fatal(err)

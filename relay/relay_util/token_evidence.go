@@ -6,22 +6,21 @@ import (
 
 	"one-api/model"
 	"one-api/types"
+
+	"github.com/shopspring/decimal"
 )
 
 // tokenPartitionAdjustment contains only derived billing units.  It is never
 // copied into provider evidence fields or ProviderTokenFields.
 type tokenPartitionAdjustment struct {
-	prompt     float64
-	completion float64
+	prompt     decimal.Decimal
+	completion decimal.Decimal
 }
 
-// assessTokenEvidenceForPrice separates the provider's base token fact from
-// the partition facts needed by the effective price.  A missing partition
-// whose multiplier is one (or whose side has a zero effective price) cannot
-// change the charge.  A declared exhaustive partition may derive its missing
-// remainder only when all unknown buckets have the same multiplier.
+// 未知分区与普通 Token 同价时可直接用总量。已声明穷尽的分区还可在
+// 未知项彼此同价时按余量计费。两种判断均使用完整倍率乘积。
 // 按次价跳过分区倍率计算，仍检查已声明分区与计费证据的一致性。
-func assessTokenEvidenceForPrice(usage *types.Usage, policy quotaPricePolicy) (PriceComponentStatus, tokenPartitionAdjustment) {
+func assessTokenEvidenceForPrice(usage *types.Usage, policy *quotaPricePolicy) (PriceComponentStatus, tokenPartitionAdjustment) {
 	if usage == nil || !usage.HasProviderBaseUsage() {
 		return PriceComponentMissingEvidence, tokenPartitionAdjustment{}
 	}
@@ -82,30 +81,16 @@ func assessTokenEvidenceForPrice(usage *types.Usage, policy quotaPricePolicy) (P
 		}
 
 		remaining := int64(baseTokens) - knownSum
-		ratio, sameRatio, ratioValid := missingTokenPartitionRatio(policy, missing)
-		if !ratioValid {
-			return PriceComponentMissingEvidence, tokenPartitionAdjustment{}
-		}
-		sideRate := policy.price.GetOutput() * policy.groupRatio
-		if prompt {
-			sideRate = policy.price.GetInput() * policy.groupRatio
-		}
-		if remaining != 0 && sideRate != 0 && !sameRatio {
+		ratio, sameRatio, ratioValid := missingTokenPartitionRatio(policy, missing, prompt)
+		if !ratioValid || remaining != 0 && policy.hasTokenBasePrice(prompt) && !sameRatio {
 			return PriceComponentMissingEvidence, tokenPartitionAdjustment{}
 		}
 		if remaining != 0 {
-			sideMultiplier := policy.outputMultiplier
+			delta := decimal.NewFromInt(remaining).Mul(ratio.Sub(policy.rates.For("", prompt)))
 			if prompt {
-				sideMultiplier = policy.inputMultiplier
-			}
-			delta := float64(remaining) * (ratio - sideMultiplier)
-			if math.IsNaN(delta) || math.IsInf(delta, 0) {
-				return PriceComponentMissingEvidence, tokenPartitionAdjustment{}
-			}
-			if prompt {
-				adjustment.prompt += delta
+				adjustment.prompt = adjustment.prompt.Add(delta)
 			} else {
-				adjustment.completion += delta
+				adjustment.completion = adjustment.completion.Add(delta)
 			}
 		}
 	}
@@ -119,39 +104,28 @@ func assessTokenEvidenceForPrice(usage *types.Usage, policy quotaPricePolicy) (P
 		// default ratio of one: a producer uses such a key to say that a
 		// separate, non-priceable fact (for example a cache partition
 		// consistency check) failed.
-		if _, knownDimension := model.ExtraKeyIsPrompt[key]; !knownDimension {
+		prompt, knownDimension := model.ExtraKeyIsPrompt[key]
+		if !knownDimension {
 			return PriceComponentMissingEvidence, tokenPartitionAdjustment{}
 		}
 		if timesPrice {
 			continue
 		}
-		prompt := model.ExtraKeyIsPrompt[key]
-		ratio := policy.price.GetExtraRatio(key) * policy.rates.For(key, prompt)
-		if math.IsNaN(ratio) || math.IsInf(ratio, 0) || ratio < 0 {
+		ratio, ok := policy.extraTokenRatio(key, prompt)
+		if !ok || policy.hasTokenBasePrice(prompt) && !ratio.Equal(policy.rates.For("", prompt)) {
 			return PriceComponentMissingEvidence, tokenPartitionAdjustment{}
 		}
-		sideMultiplier := policy.outputMultiplier
-		if prompt {
-			sideMultiplier = policy.inputMultiplier
-		}
-		if ratio == sideMultiplier {
-			continue
-		}
-		if prompt, knownDimension := model.ExtraKeyIsPrompt[key]; knownDimension {
-			base := policy.price.GetOutput()
-			if prompt {
-				base = policy.price.GetInput()
-			}
-			if base*policy.groupRatio == 0 {
-				continue
-			}
-		} else if effectiveTokenSideRate(policy, true) == 0 && effectiveTokenSideRate(policy, false) == 0 {
-			continue
-		}
-		return PriceComponentMissingEvidence, tokenPartitionAdjustment{}
 	}
 
 	return PriceComponentPriceable, adjustment
+}
+
+func (policy *quotaPricePolicy) hasTokenBasePrice(prompt bool) bool {
+	base := policy.price.GetOutput()
+	if prompt {
+		base = policy.price.GetInput()
+	}
+	return base != 0 && policy.groupRatio != 0
 }
 
 func normalizedTokenEvidenceKeys(keys []string) []string {
@@ -200,40 +174,18 @@ func tokenPartitionFacts(usage *types.Usage, group []string, extraTokens map[str
 	return knownSum, missing
 }
 
-func missingTokenPartitionRatio(policy quotaPricePolicy, missing []string) (ratio float64, same bool, valid bool) {
-	if len(missing) == 0 {
-		return 1, true, true
-	}
+func missingTokenPartitionRatio(policy *quotaPricePolicy, missing []string, prompt bool) (ratio decimal.Decimal, same bool, valid bool) {
 	same = true
-	ratio = policy.price.GetExtraRatio(missing[0]) * policy.rates.For(missing[0], model.ExtraKeyIsPrompt[missing[0]])
-	if math.IsNaN(ratio) || math.IsInf(ratio, 0) || ratio < 0 {
-		return 0, false, false
-	}
-	for _, key := range missing[1:] {
-		candidate := policy.price.GetExtraRatio(key) * policy.rates.For(key, model.ExtraKeyIsPrompt[key])
-		if math.IsNaN(candidate) || math.IsInf(candidate, 0) || candidate < 0 {
-			return 0, false, false
+	for i, key := range missing {
+		candidate, ok := policy.extraTokenRatio(key, prompt)
+		if !ok {
+			return decimal.Zero, false, false
 		}
-		if candidate != ratio {
+		if i == 0 {
+			ratio = candidate
+		} else if !candidate.Equal(ratio) {
 			same = false
 		}
 	}
-	if len(missing) == 1 {
-		same = true
-	}
 	return ratio, same, true
-}
-
-func effectiveTokenSideRate(policy quotaPricePolicy, prompt bool) float64 {
-	rate := policy.price.GetOutput()
-	multiplier := policy.outputMultiplier
-	if prompt {
-		rate = policy.price.GetInput()
-		multiplier = policy.inputMultiplier
-	}
-	rate *= policy.groupRatio * multiplier
-	if math.IsNaN(rate) || math.IsInf(rate, 0) {
-		return math.NaN()
-	}
-	return rate
 }

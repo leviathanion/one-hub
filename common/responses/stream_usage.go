@@ -1,16 +1,31 @@
 package responses
 
 import (
-	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"io"
-	"strconv"
 	"strings"
 
 	"one-api/types"
 )
+
+// StreamEventFields 只读取观察所需的原始字段。response 的含义由事件类型决定。
+type StreamEventFields struct {
+	Type              json.RawMessage `json:"type,case:strict"`
+	ResponseID        json.RawMessage `json:"response_id,case:strict"`
+	Response          json.RawMessage `json:"response,case:strict"`
+	Item              json.RawMessage `json:"item,case:strict"`
+	ItemID            json.RawMessage `json:"item_id,case:strict"`
+	OutputIndex       json.RawMessage `json:"output_index,case:strict"`
+	PartialImageIndex json.RawMessage `json:"partial_image_index,case:strict"`
+}
+
+func (raw *StreamEventFields) EventType() string {
+	var eventType string
+	_ = json.Unmarshal(raw.Type, &eventType)
+	return strings.TrimSpace(eventType)
+}
 
 type StreamUsageEvent struct {
 	Type              string                          `json:"type"`
@@ -21,314 +36,196 @@ type StreamUsageEvent struct {
 	Response          *types.OpenAIResponsesResponses `json:"response,omitempty"`
 }
 
-// ToolBillingStreamTracker deduplicates cumulative stream evidence for one
-// Responses turn. Item IDs are authoritative; output_index is the stable
-// fallback used by providers that omit the ID on lifecycle events.
-type ToolBillingStreamTracker struct {
-	aliasOwners    map[[sha256.Size]byte]int
-	entries        []toolBillingIdentity
-	anonymousCount int
-	maxEntries     int
-}
-
-type toolBillingIdentity struct {
-	id       [sha256.Size]byte
-	callID   [sha256.Size]byte
-	index    [sha256.Size]byte
-	hasID    bool
-	hasCall  bool
-	hasIndex bool
+// 每个 done 只记录一个去重键。保留摘要以限制上游长 ID 占用的内存。
+type SearchUsageTracker struct {
+	doneIDs              map[[sha256.Size]byte]bool
+	doneIndexes          map[int]bool
+	count                int
+	service, contextSize string
 }
 
 const maxToolBillingStreamEntries = 1024
-const maxToolBillingDimensionBytes = 256
 
 var errToolBillingStreamLimit = errors.New("responses tool billing stream state limit exceeded")
-var errToolBillingStreamIdentityConflict = errors.New("responses tool billing stream identity conflict")
-
-var trackedStreamUsageEvents = map[string]struct{}{
-	"response.created":                             {},
-	"response.output_item.added":                   {},
-	"response.output_item.done":                    {},
-	"response.image_generation_call.partial_image": {},
-	"response.completed":                           {},
-	"response.failed":                              {},
-	"response.incomplete":                          {},
-}
 
 func ParseStreamUsageEvent(payload []byte) (StreamUsageEvent, bool) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(payload, &fields); err != nil {
+	return parseStreamUsageEvent(payload, "")
+}
+
+// 恢复流可能从排队或处理中的快照开始。只接收归属于已有任务的用量证据。
+func ParseStoredStreamUsageEvent(payload []byte, ownerID string) (StreamUsageEvent, bool) {
+	if ownerID == "" {
 		return StreamUsageEvent{}, false
 	}
-	var event StreamUsageEvent
-	types.DecodeOptionalRawField(fields, "type", &event.Type)
-	event.Type = strings.TrimSpace(event.Type)
-	if _, ok := trackedStreamUsageEvents[event.Type]; !ok {
+	return parseStreamUsageEvent(payload, ownerID)
+}
+
+func parseStreamUsageEvent(payload []byte, ownerID string) (StreamUsageEvent, bool) {
+	// 跳过 delta、图片正文和未知扩展。先按事件名筛选，再独立解码所需证据。
+	var raw StreamEventFields
+	if err := json.Unmarshal(payload, &raw); err != nil {
 		return StreamUsageEvent{}, false
 	}
-	types.DecodeOptionalRawField(fields, "item", &event.Item)
-	itemIDValid := types.DecodeOptionalRawField(fields, "item_id", &event.ItemID)
-	outputIndexValid := types.DecodeOptionalRawField(fields, "output_index", &event.OutputIndex)
-	partialIndexValid := types.DecodeOptionalRawField(fields, "partial_image_index", &event.PartialImageIndex)
-	if (event.Type == "response.output_item.added" || event.Type == "response.output_item.done" || event.Type == "response.image_generation_call.partial_image") && (!itemIDValid || !outputIndexValid || !partialIndexValid) {
+	eventType := raw.EventType()
+	lifecycle := IsResponseLifecycleEvent(eventType)
+	if !lifecycle {
+		switch eventType {
+		case "response.output_item.added", "response.output_item.done", "response.image_generation_call.partial_image":
+		default:
+			return StreamUsageEvent{}, false
+		}
+	}
+	event := StreamUsageEvent{Type: eventType}
+	types.DecodeOptionalRawValue(raw.Item, &event.Item)
+	itemIDValid := types.DecodeOptionalRawValue(raw.ItemID, &event.ItemID)
+	outputIndexValid := types.DecodeOptionalRawValue(raw.OutputIndex, &event.OutputIndex)
+	partialIndexValid := types.DecodeOptionalRawValue(raw.PartialImageIndex, &event.PartialImageIndex)
+	if !lifecycle && (!itemIDValid || !outputIndexValid || !partialIndexValid) {
 		// 无法关联的 item 不能降级为匿名收费；其他事件的独立 Response 证据仍可提取。
 		return StreamUsageEvent{}, false
 	}
-	if raw := fields["response"]; len(raw) > 0 && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+	if len(raw.Response) > 0 && !isRawNull(raw.Response) {
 		event.Response = &types.OpenAIResponsesResponses{}
-		if err := event.Response.DecodeCapturedProviderJSON(raw); err != nil {
+		if err := event.Response.DecodeCapturedProviderJSON(raw.Response); err != nil {
+			if ownerID != "" {
+				return StreamUsageEvent{}, false
+			}
 			event.Response = nil
 		}
 	}
-	return event, true
+	// 工具事件可以省略嵌套响应。持久化的生命周期快照必须自带身份。
+	if ownerID != "" && lifecycle && (event.Response == nil || event.Response.ID == "") {
+		return StreamUsageEvent{}, false
+	}
+	id, valid := event.Response.EventResponseID(raw.ResponseID)
+	return event, valid && (ownerID == "" || id == "" || id == ownerID)
 }
 
-func ResponsesSearchBilling(response *types.OpenAIResponsesResponses) (serviceType, billingType string) {
-	return types.ResponsesWebSearchBilling(response)
+// 增量沿用首次计数的键，结算时再根据全部声明选择费率。
+func (t *SearchUsageTracker) ObserveTools(response *types.OpenAIResponsesResponses) {
+	if t.count != 0 {
+		return
+	}
+	if service, size := types.ResponsesWebSearchBilling(response); service != "" {
+		t.service, t.contextSize = service, size
+	}
 }
 
-func ApplyResponsesStreamOutputItemBillingWithToolTracker(usage *types.Usage, eventType string, item *types.ResponsesOutput, itemID string, outputIndex *int, searchServiceType, searchType string, toolTracker *ToolBillingStreamTracker) error {
-	if usage == nil || item == nil {
+func (t *SearchUsageTracker) Service() string {
+	return cmp.Or(t.service, types.APIToolTypeWebSearchPreview)
+}
+
+func (t *SearchUsageTracker) ObserveDone(usage *types.Usage, item *types.ResponsesOutput, itemID string, outputIndex *int) error {
+	if usage == nil || item == nil || item.Type != types.InputTypeWebSearchCall {
 		return nil
 	}
-	if item.Type == types.InputTypeImageGenerationCall {
-		// Image generation is committed only by a successful response terminal.
-		// The tracker already captured a completed output item and its partials.
+	bill, unknown := types.ShouldBillResponsesWebSearch(*item)
+	if !bill {
 		return nil
 	}
-	switch item.Type {
-	case types.InputTypeWebSearchCall:
-		// added normally carries in_progress. A completed done event is the first
-		// stream fact that proves the hosted search actually ran.
-		if eventType != "response.output_item.done" {
-			return nil
+	id := cmp.Or(item.ID, itemID, item.CallID)
+	key := sha256.Sum256([]byte(id))
+	if t.doneIDs[key] || outputIndex != nil && t.doneIndexes[*outputIndex] {
+		return nil
+	}
+	if err := t.addSearches(usage, 1, unknown); err != nil {
+		return err
+	}
+	if id != "" {
+		if t.doneIDs == nil {
+			t.doneIDs = make(map[[sha256.Size]byte]bool)
 		}
-		bill, unknownAction := types.ShouldBillResponsesWebSearch(*item)
-		if !bill {
-			return nil
+		t.doneIDs[key] = true
+	} else if outputIndex != nil {
+		if t.doneIndexes == nil {
+			t.doneIndexes = make(map[int]bool)
 		}
-		if searchType == "" {
-			searchType = "medium"
-		}
-		if searchServiceType == "" {
-			searchServiceType = types.APIToolTypeWebSearchPreview
-		}
-		if err := ValidateResponsesStreamToolBillingDimensions(searchServiceType, searchType); err != nil {
-			return err
-		}
-		marked, err := toolTracker.mark(itemID, item, outputIndex)
-		if err != nil {
-			return err
-		}
-		if !marked {
-			return nil
-		}
-		if unknownAction {
-			usage.AddBillingDiagnostic("web_search_action_unknown")
-		}
-		usage.IncProviderExtraBilling(searchServiceType, searchType)
+		t.doneIndexes[*outputIndex] = true
 	}
 	return nil
 }
 
-func ValidateResponsesStreamToolBillingDimensions(serviceType, billingType string) error {
-	if len(strings.TrimSpace(serviceType)) > maxToolBillingDimensionBytes || len(strings.TrimSpace(billingType)) > maxToolBillingDimensionBytes {
+func (t *SearchUsageTracker) ObserveTerminal(usage *types.Usage, response *types.OpenAIResponsesResponses) error {
+	if usage == nil || response == nil || len(response.Output) == 0 {
+		return nil
+	}
+	t.ObserveTools(response)
+	// 终态是累计快照。只补充 done 未覆盖的搜索，匿名项和重复快照取累计数较大值。
+	identified := len(t.doneIDs) + len(t.doneIndexes)
+	completed := 0
+	unknown := false
+	for index := range response.Output {
+		item := &response.Output[index]
+		if item.Type != types.InputTypeWebSearchCall {
+			continue
+		}
+		bill, unclassified := types.ShouldBillResponsesWebSearch(*item)
+		if !bill {
+			continue
+		}
+		completed++
+		if !t.doneIndexes[index] && (item.ID != "" || item.CallID != "") && !t.hasDoneID(item.ID) && !t.hasDoneID(item.CallID) {
+			identified++
+		}
+		unknown = unknown || unclassified
+	}
+	return t.addSearches(usage, max(completed, identified)-t.count, unknown)
+}
+
+func (t *SearchUsageTracker) hasDoneID(id string) bool {
+	return id != "" && len(t.doneIDs) > 0 && t.doneIDs[sha256.Sum256([]byte(id))]
+}
+
+func (t *SearchUsageTracker) addSearches(usage *types.Usage, delta int, unknown bool) error {
+	if delta <= 0 {
+		return nil
+	}
+	if t.count+delta > maxToolBillingStreamEntries {
 		return errToolBillingStreamLimit
 	}
+	if unknown {
+		usage.AddBillingDiagnostic("web_search_action_unknown")
+	}
+	service := t.Service()
+	current := usage.ExtraBilling[service]
+	usage.SetProviderExtraBilling(service, cmp.Or(t.contextSize, "medium"), current.CallCount+delta)
+	t.count += delta
 	return nil
 }
 
-// ApplyResponsesTerminalOutputItemBillingWithToolTracker treats one terminal
-// response as one observation: either all previously unseen tool facts commit,
-// or none of that frame changes the tracker or cumulative billing.
-func ApplyResponsesTerminalOutputItemBillingWithToolTracker(usage *types.Usage, response *types.OpenAIResponsesResponses, searchServiceType, searchType string, toolTracker *ToolBillingStreamTracker) error {
-	if usage == nil || response == nil {
-		return nil
-	}
-	candidateUsage := *usage
-	candidateUsage.ExtraBilling = cloneResponsesExtraBilling(usage.ExtraBilling)
-	candidateUsage.ProviderExtraBilling = cloneResponsesProviderExtraBilling(usage.ProviderExtraBilling)
-	candidateUsage.BillingDiagnostics = cloneResponsesBillingDiagnostics(usage.BillingDiagnostics)
+// StreamUsageTracker 在同一条 Responses SSE 中累计工具证据，创建流和恢复流共用。
+type StreamUsageTracker struct {
+	images ImageGenerationStreamTracker
+	search SearchUsageTracker
+}
 
-	var candidateTracker *ToolBillingStreamTracker
-	if toolTracker != nil {
-		cloned := toolTracker.clone()
-		candidateTracker = &cloned
-	}
-	for outputIndex := range response.Output {
-		item := &response.Output[outputIndex]
-		if err := ApplyResponsesStreamOutputItemBillingWithToolTracker(
-			&candidateUsage,
-			"response.output_item.done",
-			item,
-			item.ID,
-			&outputIndex,
-			searchServiceType,
-			searchType,
-			candidateTracker,
-		); err != nil {
-			return err
+func (t *StreamUsageTracker) Observe(usage *types.Usage, event StreamUsageEvent) error {
+	imageErr := ObserveBillingFailure(usage, types.APIToolTypeImageGeneration, t.images.ObserveUsageEvent(event))
+	switch event.Type {
+	case "response.created", "response.queued", "response.in_progress":
+		if usage != nil && event.Response != nil {
+			event.Response.ApplyUsageAttribution(usage)
+			usage.ResponsesSearch.Observe(event.Response, false)
 		}
-	}
-	usage.ExtraBilling = candidateUsage.ExtraBilling
-	usage.ProviderExtraBilling = candidateUsage.ProviderExtraBilling
-	usage.BillingDiagnostics = candidateUsage.BillingDiagnostics
-	if toolTracker != nil {
-		*toolTracker = *candidateTracker
-	}
-	return nil
-}
-
-func (t *ToolBillingStreamTracker) clone() ToolBillingStreamTracker {
-	if t == nil {
-		return ToolBillingStreamTracker{}
-	}
-	cloned := *t
-	cloned.entries = append([]toolBillingIdentity(nil), t.entries...)
-	if t.aliasOwners != nil {
-		cloned.aliasOwners = make(map[[sha256.Size]byte]int, len(t.aliasOwners))
-		for key, owner := range t.aliasOwners {
-			cloned.aliasOwners[key] = owner
+		t.search.ObserveTools(event.Response)
+	case "response.output_item.done":
+		err := t.search.ObserveDone(usage, event.Item, event.ItemID, event.OutputIndex)
+		return errors.Join(imageErr, err)
+	case "response.completed", "response.failed", "response.incomplete":
+		if event.Response != nil {
+			event.Response.Usage.MarkProviderReported()
 		}
+		return errors.Join(imageErr, applyResponsesUsageWithTrackers(usage, event.Response, &t.images, &t.search))
 	}
-	return cloned
+	return imageErr
 }
 
-func (t *ToolBillingStreamTracker) mark(eventItemID string, item *types.ResponsesOutput, outputIndex *int) (bool, error) {
-	if t == nil {
-		return true, nil
+// ObserveStoredResponsesUsage 仅用于已关联到持久化任务的上游响应。
+func ObserveStoredResponsesUsage(response *types.OpenAIResponsesResponses, usage *types.Usage) {
+	if response != nil {
+		response.Usage.MarkProviderReported()
 	}
-	identity, hasIdentity, err := responsesToolBillingIdentity(eventItemID, item, outputIndex)
-	if err != nil {
-		return false, err
-	}
-	if !hasIdentity {
-		if t.entryCount() >= t.entryLimit() {
-			return false, errToolBillingStreamLimit
-		}
-		t.anonymousCount++
-		return true, nil
-	}
-	owner := -1
-	for _, alias := range identity.aliases() {
-		if existing, ok := t.aliasOwners[alias]; ok {
-			if owner >= 0 && owner != existing {
-				return false, errToolBillingStreamIdentityConflict
-			}
-			owner = existing
-		}
-	}
-	if owner < 0 {
-		if t.entryCount() >= t.entryLimit() {
-			return false, errToolBillingStreamLimit
-		}
-		owner = len(t.entries)
-		if t.aliasOwners == nil {
-			t.aliasOwners = make(map[[sha256.Size]byte]int, 3)
-		}
-		t.entries = append(t.entries, identity)
-		for _, alias := range identity.aliases() {
-			t.aliasOwners[alias] = owner
-		}
-		return true, nil
-	}
-	if owner >= len(t.entries) || toolBillingIdentityConflicts(t.entries[owner], identity) {
-		return false, errToolBillingStreamIdentityConflict
-	}
-	merged := mergeToolBillingIdentity(t.entries[owner], identity)
-	t.entries[owner] = merged
-	for _, alias := range identity.aliases() {
-		t.aliasOwners[alias] = owner
-	}
-	return false, nil
-}
-
-func (t *ToolBillingStreamTracker) entryCount() int {
-	if t == nil {
-		return 0
-	}
-	return len(t.entries) + t.anonymousCount
-}
-
-func (t *ToolBillingStreamTracker) entryLimit() int {
-	if t != nil && t.maxEntries > 0 {
-		return t.maxEntries
-	}
-	return maxToolBillingStreamEntries
-}
-
-func responsesToolBillingIdentity(eventItemID string, item *types.ResponsesOutput, outputIndex *int) (toolBillingIdentity, bool, error) {
-	var identity toolBillingIdentity
-	topLevelID := eventItemID
-	itemID := ""
-	if item != nil {
-		itemID = item.ID
-	}
-	if topLevelID != "" && itemID != "" && topLevelID != itemID {
-		return toolBillingIdentity{}, false, errToolBillingStreamIdentityConflict
-	}
-	if topLevelID == "" {
-		topLevelID = itemID
-	}
-	if topLevelID != "" {
-		identity.id = hashResponsesToolBillingIdentity("id", topLevelID)
-		identity.hasID = true
-	}
-	if item != nil {
-		if callID := item.CallID; callID != "" {
-			identity.callID = hashResponsesToolBillingIdentity("call", callID)
-			identity.hasCall = true
-		}
-	}
-	if outputIndex != nil {
-		identity.index = hashResponsesToolBillingIdentity("index", strconv.Itoa(*outputIndex))
-		identity.hasIndex = true
-	}
-	return identity, identity.hasID || identity.hasCall || identity.hasIndex, nil
-}
-
-func (i toolBillingIdentity) aliases() [][sha256.Size]byte {
-	aliases := make([][sha256.Size]byte, 0, 3)
-	if i.hasID {
-		aliases = append(aliases, i.id)
-	}
-	if i.hasCall {
-		aliases = append(aliases, i.callID)
-	}
-	if i.hasIndex {
-		aliases = append(aliases, i.index)
-	}
-	return aliases
-}
-
-func toolBillingIdentityConflicts(existing, incoming toolBillingIdentity) bool {
-	return existing.hasID && incoming.hasID && existing.id != incoming.id ||
-		existing.hasCall && incoming.hasCall && existing.callID != incoming.callID ||
-		existing.hasIndex && incoming.hasIndex && existing.index != incoming.index
-}
-
-func mergeToolBillingIdentity(existing, incoming toolBillingIdentity) toolBillingIdentity {
-	if incoming.hasID {
-		existing.id, existing.hasID = incoming.id, true
-	}
-	if incoming.hasCall {
-		existing.callID, existing.hasCall = incoming.callID, true
-	}
-	if incoming.hasIndex {
-		existing.index, existing.hasIndex = incoming.index, true
-	}
-	return existing
-}
-
-func hashResponsesToolBillingIdentity(kind, value string) [sha256.Size]byte {
-	hash := sha256.New()
-	_, _ = io.WriteString(hash, kind)
-	_, _ = hash.Write([]byte{0})
-	_, _ = io.WriteString(hash, value)
-	var identity [sha256.Size]byte
-	copy(identity[:], hash.Sum(nil))
-	return identity
+	ApplyResponsesUsage(usage, response)
 }
 
 func ApplyResponsesUsage(usage *types.Usage, response *types.OpenAIResponsesResponses) {
@@ -336,63 +233,49 @@ func ApplyResponsesUsage(usage *types.Usage, response *types.OpenAIResponsesResp
 }
 
 func ApplyResponsesUsageWithImageTracker(usage *types.Usage, response *types.OpenAIResponsesResponses, imageTracker *ImageGenerationStreamTracker) {
+	_ = applyResponsesUsageWithTrackers(usage, response, imageTracker, nil)
+}
+
+func applyResponsesUsageWithTrackers(usage *types.Usage, response *types.OpenAIResponsesResponses, imageTracker *ImageGenerationStreamTracker, searchTracker *SearchUsageTracker) error {
 	if usage == nil || response == nil {
-		return
+		return nil
 	}
 	response.ApplyUsageAttribution(usage)
-	attributionConflict := usage.AttributionConflict
-	existingExtraBilling := cloneResponsesExtraBilling(usage.ExtraBilling)
-	existingProviderExtraBilling := cloneResponsesProviderExtraBilling(usage.ProviderExtraBilling)
-	existingDiagnostics := cloneResponsesBillingDiagnostics(usage.BillingDiagnostics)
-	responseModel := usage.ResponseModel
-	serviceTier := usage.ServiceTier
 	if response.Model != "" {
-		responseModel = response.Model
+		usage.ResponseModel = response.Model
 	}
 	if response.ServiceTier != "" {
-		serviceTier = response.ServiceTier
-	}
-	if response.Usage == nil {
-		usage.ResponseModel = responseModel
-		usage.ServiceTier = serviceTier
-		terminalBilling := &types.Usage{}
-		imageTracker.ApplyExtraBilling(response, terminalBilling)
-		mergeResponsesExtraBillingMax(usage, terminalBilling.ExtraBilling)
-		mergeResponsesProviderExtraBilling(usage, terminalBilling.ProviderExtraBilling)
-		usage.MergeBillingDiagnostics(terminalBilling.BillingDiagnostics)
-		return
+		usage.ServiceTier = response.ServiceTier
 	}
 	resolved := response.Usage.ToOpenAIUsage()
-	imageTracker.ApplyExtraBilling(response, resolved)
-	mergeResponsesExtraBillingMax(resolved, existingExtraBilling)
-	mergeResponsesProviderExtraBilling(resolved, existingProviderExtraBilling)
-	resolved.MergeBillingDiagnostics(existingDiagnostics)
+	if resolved == nil {
+		resolved = &types.Usage{}
+	}
+	var trackingErr error
+	if searchTracker == nil {
+		imageTracker.ApplyExtraBilling(response, resolved)
+	} else {
+		// 流的终态可能只包含一部分 output，沿用已有身份补齐新项。
+		imageTracker.ApplyImageGenerationBilling(response, resolved)
+		resolved.ResponsesSearch.Observe(response, true)
+		trackingErr = searchTracker.ObserveTerminal(usage, response)
+	}
+	if response.Usage == nil {
+		MergeResponsesExtraBillingMax(usage, resolved.ExtraBilling)
+		mergeResponsesProviderExtraBilling(usage, resolved.ProviderExtraBilling)
+		usage.ResponsesSearch.Merge(resolved.ResponsesSearch)
+		usage.MergeBillingDiagnostics(resolved.BillingDiagnostics)
+		return trackingErr
+	}
+	MergeResponsesExtraBillingMax(resolved, usage.ExtraBilling)
+	mergeResponsesProviderExtraBilling(resolved, usage.ProviderExtraBilling)
+	resolved.ResponsesSearch.Merge(usage.ResponsesSearch)
+	resolved.MergeBillingDiagnostics(usage.BillingDiagnostics)
+	resolved.AttributionConflict = resolved.AttributionConflict || usage.AttributionConflict
+	resolved.ResponseModel = usage.ResponseModel
+	resolved.ServiceTier = usage.ServiceTier
 	*usage = *resolved
-	usage.AttributionConflict = usage.AttributionConflict || attributionConflict
-	usage.ResponseModel = responseModel
-	usage.ServiceTier = serviceTier
-}
-
-func cloneResponsesExtraBilling(source map[string]types.ExtraBilling) map[string]types.ExtraBilling {
-	if len(source) == 0 {
-		return nil
-	}
-	cloned := make(map[string]types.ExtraBilling, len(source))
-	for key, billing := range source {
-		cloned[key] = billing
-	}
-	return cloned
-}
-
-func cloneResponsesProviderExtraBilling(source map[string]bool) map[string]bool {
-	if len(source) == 0 {
-		return nil
-	}
-	cloned := make(map[string]bool, len(source))
-	for key, present := range source {
-		cloned[key] = present
-	}
-	return cloned
+	return trackingErr
 }
 
 func mergeResponsesProviderExtraBilling(usage *types.Usage, source map[string]bool) {
@@ -409,21 +292,10 @@ func mergeResponsesProviderExtraBilling(usage *types.Usage, source map[string]bo
 	}
 }
 
-func cloneResponsesBillingDiagnostics(source map[string]bool) map[string]bool {
-	if len(source) == 0 {
-		return nil
-	}
-	cloned := make(map[string]bool, len(source))
-	for key, value := range source {
-		cloned[key] = value
-	}
-	return cloned
-}
-
 // Streaming observations and the terminal response are cumulative views of
 // the same tool calls. Taking the larger count recovers terminal-only calls
 // without charging calls already observed in the stream twice.
-func mergeResponsesExtraBillingMax(usage *types.Usage, source map[string]types.ExtraBilling) {
+func MergeResponsesExtraBillingMax(usage *types.Usage, source map[string]types.ExtraBilling) {
 	if usage == nil || len(source) == 0 {
 		return
 	}
@@ -436,8 +308,4 @@ func mergeResponsesExtraBillingMax(usage *types.Usage, source map[string]types.E
 			usage.ExtraBilling[key] = incoming
 		}
 	}
-}
-
-func MergeResponsesExtraBillingMax(usage *types.Usage, source map[string]types.ExtraBilling) {
-	mergeResponsesExtraBillingMax(usage, source)
 }

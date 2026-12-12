@@ -11,6 +11,7 @@ import (
 	"one-api/common/providerresponse"
 	"one-api/common/requestctx"
 	"one-api/common/requester"
+	commonresponses "one-api/common/responses"
 	"one-api/types"
 
 	"github.com/gin-gonic/gin"
@@ -21,6 +22,7 @@ const nativeSSEMaxEventBytes = 16 << 20
 type nativeSSEHandler struct {
 	credentials          []string
 	framer               *requester.SSEEventFramer
+	started              bool
 	errorSeen            bool
 	providerError        *types.OpenAIErrorWithStatusCode
 	observeProviderEvent func([]byte)
@@ -53,12 +55,22 @@ func (h *nativeSSEHandler) Handle(rawLine *[]byte, emitter requester.StreamEmitt
 		h.afterFrame(append([]byte(nil), event...))
 	}
 
-	_, _, payload := audioSSEFacts(event)
-	errorEnvelope := sseEventContainsError(event)
+	logical := string(event)
+	var leadingBOM bool
+	if !h.started {
+		h.started = true
+		logical, leadingBOM = strings.CutPrefix(logical, requester.SSEUTF8BOM)
+	}
+	name, data, hasData := commonresponses.SSEEventFields(logical)
+	payload := []byte(data)
+	errorEnvelope := providerresponse.SSEPayloadContainsError(name, payload)
+	safeEvent := redactProviderSSEPayload(logical, name, payload, hasData, h.credentials...)
+	if leadingBOM {
+		safeEvent = requester.SSEUTF8BOM + safeEvent
+	}
 	if !errorEnvelope && h.observeProviderEvent != nil {
 		h.observeProviderEvent(payload)
 	}
-	safeEvent := redactProviderSSEEvent(string(event), h.credentials...)
 	if !emitter.SendData(safeEvent) {
 		return
 	}
@@ -73,19 +85,9 @@ func (h *nativeSSEHandler) Handle(rawLine *[]byte, emitter requester.StreamEmitt
 }
 
 func audioSSEFacts(event []byte) (eventName, payloadType string, payload []byte) {
-	dataLines := make([]string, 0, 1)
-	for rest := string(event); rest != ""; {
-		var line string
-		line, rest = requester.SplitSSELine(rest)
-		line = requester.SSELineContent(line)
-		switch {
-		case strings.HasPrefix(line, "event:"):
-			eventName = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(line, "event:")))
-		case strings.HasPrefix(line, "data:"):
-			dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
-		}
-	}
-	payload = []byte(strings.Join(dataLines, "\n"))
+	name, data, _ := commonresponses.SSEEventFields(string(event))
+	eventName = strings.ToLower(strings.TrimSpace(name))
+	payload = []byte(data)
 	var envelope struct {
 		Type string `json:"type"`
 	}

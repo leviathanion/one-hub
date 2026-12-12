@@ -8,6 +8,14 @@ const extraRatiosConfig = [
     isPrompt: true
   },
   {
+    key: 'ttl_30m_tokens',
+    isPrompt: true
+  },
+  {
+    key: 'ttl_12h_tokens',
+    isPrompt: true
+  },
+  {
     key: 'cache_creation_input_tokens',
     isPrompt: true
   },

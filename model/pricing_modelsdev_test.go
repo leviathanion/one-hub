@@ -50,7 +50,10 @@ func TestModelsDevMultipleTiersAndCacheAbsoluteRates(t *testing.T) {
 		in, out, cache, write float64
 	}{{100, 1, 1, 1, 1}, {101, 2, 1.5, 1, 1}, {200, 2, 1.5, 1, 1}, {201, 4, 2, 4, 1}} {
 		r := p.RateRules.Data().Evaluate(PriceRuleFacts{InputTokens: &tc.tokens})
-		if r.Conflict || r.Missing || r.Input != tc.in || r.Output != tc.out || r.Extra[config.UsageExtraCacheReadInputTokens] != tc.cache || r.Extra[config.UsageExtraCacheWrite] != tc.write || r.Extra[config.UsageExtraEphemeral1hInputTokens] != tc.write {
+		if r.Conflict || r.Missing || r.Input.InexactFloat64() != tc.in || r.Output.InexactFloat64() != tc.out ||
+			r.For(config.UsageExtraCacheReadInputTokens, true).InexactFloat64() != tc.cache ||
+			r.For(config.UsageExtraCacheWrite, true).InexactFloat64() != tc.write ||
+			r.For(config.UsageExtraEphemeral1hInputTokens, true).InexactFloat64() != tc.write {
 			t.Fatalf("tokens=%d result=%+v", tc.tokens, r)
 		}
 	}

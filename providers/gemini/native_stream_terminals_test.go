@@ -80,6 +80,34 @@ func TestNativeGeminiBlockedPromptIsAValidStreamTerminal(t *testing.T) {
 	}
 }
 
+func TestNativeGeminiStreamPreservesSSEFramingAndUsage(t *testing.T) {
+	const event = `data: {"promptFeedback":{"blockReason":"SAFETY"},"usageMetadata":{"promptTokenCount":2,"totalTokenCount":2}}`
+	for name, wire := range map[string]string{
+		"leading BOM":       requester.SSEUTF8BOM + event + "\n\n",
+		"CR only":           event + "\r\r",
+		"mixed":             ": ping\r\nid: 1\r" + strings.Replace(event, ",", ",\r: detail\rdata:", 1) + "\r\n\n",
+		"trailing comments": event + "\n\n: ping\r\n: last",
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, streamErr, usage := collectNativeGeminiStream(t, `{"contents":[]}`, wire)
+			if got != wire || !errors.Is(streamErr, io.EOF) {
+				t.Fatalf("原生流交付错误：got %q, want %q, err=%v", got, wire, streamErr)
+			}
+			if !usage.ProviderReported || usage.PromptTokens != 2 || usage.TotalTokens != 2 {
+				t.Fatalf("原生流丢失用量：%+v", usage)
+			}
+		})
+	}
+}
+
+func TestNativeGeminiStreamRejectsTruncatedDataAfterTerminal(t *testing.T) {
+	const event = "data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n"
+	_, streamErr, _ := collectNativeGeminiStream(t, `{"contents":[]}`, event+": ping\ndata: {\"usageMetadata\":")
+	if !errors.Is(streamErr, requester.ErrStreamProtocolTerminalMissing) {
+		t.Fatalf("未完成的事件被当作尾部注释：%v", streamErr)
+	}
+}
+
 func TestNativeGeminiStreamKeepsAllCandidatesAndFinalUsage(t *testing.T) {
 	first := "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"first\"}]},\"finishReason\":\"STOP\",\"index\":0}]}\n\n"
 	second := "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"second\"}]},\"finishReason\":\"STOP\",\"index\":1}]}\n\n"
@@ -87,6 +115,9 @@ func TestNativeGeminiStreamKeepsAllCandidatesAndFinalUsage(t *testing.T) {
 	wire := first + second + usage
 	for _, requestBody := range []string{
 		`{"contents":[],"generationConfig":{"candidateCount":2}}`,
+		`{"contents":[],"generationConfig":{"candidateCount":"2","future":{"enabled":true}}}`,
+		`{"contents":[],"generationConfig":{"candidateCount":2.0}}`,
+		`{"contents":[],"generationConfig":{"candidateCount":2e0}}`,
 		`{"contents":[],"generation_config":{"candidate_count":2}}`,
 		`{"contents":[],"generationConfig":{"candidate_count":2}}`,
 		`{"contents":[],"generation_config":{"candidateCount":2}}`,
@@ -104,7 +135,6 @@ func TestNativeGeminiStreamKeepsAllCandidatesAndFinalUsage(t *testing.T) {
 			}
 		})
 	}
-
 }
 
 func TestNativeGeminiIncompleteCandidatesKeepTerminalMissing(t *testing.T) {
@@ -114,13 +144,28 @@ func TestNativeGeminiIncompleteCandidatesKeepTerminalMissing(t *testing.T) {
 		wire        string
 	}{
 		{
+			name:        "unspecified block reason",
+			requestBody: `{"contents":[]}`,
+			wire:        `data: {"promptFeedback":{"blockReason":"BLOCK_REASON_UNSPECIFIED"}}` + "\n\n",
+		},
+		{
+			name:        "unspecified finish reason",
+			requestBody: `{"contents":[]}`,
+			wire:        `data: {"candidates":[{"finishReason":"FINISH_REASON_UNSPECIFIED"}]}` + "\n\n",
+		},
+		{
+			name:        "BOM after first event is part of the field name",
+			requestBody: `{"contents":[]}`,
+			wire:        ": ping\n\n" + requester.SSEUTF8BOM + `data: {"candidates":[{"finishReason":"STOP"}]}` + "\n\n",
+		},
+		{
 			name:        "candidate count two receives one candidate",
 			requestBody: `{"contents":[],"generationConfig":{"candidateCount":2}}`,
 			wire:        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"only\"}]},\"finishReason\":\"STOP\",\"index\":0}]}\n\n",
 		},
 		{
 			name:        "ProtoJSON candidate count two receives one candidate",
-			requestBody: `{"contents":[],"generation_config":{"candidate_count":2}}`,
+			requestBody: `{"contents":[],"generation_config":{"candidate_count":"2"}}`,
 			wire:        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"only\"}]},\"finishReason\":\"STOP\",\"index\":0}]}\n\n",
 		},
 		{

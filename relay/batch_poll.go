@@ -300,10 +300,10 @@ func finalizeOpenAIBatch(ctx context.Context, task *model.Task, d openAIBatchDat
 		total += decision.FinalQuota
 		confirm = true
 		d.PricedItems++
-		accumulateTaskLogUsage(d.LogUsage, evidence.usage)
+		d.LogUsage.AddTaskUsage(evidence.usage)
 		// 只保留量化 evidence，不存输出正文或请求参数。若超预算，保留
 		// 稳定来源散列和计数，不因观察存储容量而重发或扣第二次费用。
-		d.Evidence[customID] = captureBackgroundUsage(hex.EncodeToString(evidence.digest[:]), evidence.usage)
+		d.Evidence[customID] = captureUsageEvidence(hex.EncodeToString(evidence.digest[:]), evidence.usage)
 	}
 	raw, err := encodeBatchData(d)
 	if err != nil {

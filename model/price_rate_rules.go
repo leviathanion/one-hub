@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 	_ "time/tzdata"
+
+	"github.com/shopspring/decimal"
 )
 
 const (
@@ -65,8 +67,19 @@ type PriceRateMultiplier struct {
 	Extra  map[string]float64 `json:"extra_multipliers,omitempty"`
 }
 
-func (m PriceRateMultiplier) For(key string, prompt bool) float64 {
+func (m PriceRateMultiplier) extraFor(key string) (float64, bool) {
 	if value, ok := m.Extra[key]; key != "" && ok {
+		return value, true
+	}
+	if key == config.UsageExtraTTL30mTokens || key == config.UsageExtraTTL12hTokens {
+		value, ok := m.Extra[config.UsageExtraCacheWrite]
+		return value, ok
+	}
+	return 0, false
+}
+
+func (m PriceRateMultiplier) For(key string, prompt bool) float64 {
+	if value, ok := m.extraFor(key); ok {
 		return value
 	}
 	if prompt && m.Input != nil {
@@ -98,17 +111,16 @@ type PriceRuleMatch struct {
 	ExtraMultipliers map[string]float64 `json:"extra_multipliers,omitempty"`
 }
 
+// PriceRuleResult 仅对单独配置的维度保存倍率，其余维度继承输入或输出的完整乘积。
 type PriceRuleResult struct {
-	Input       float64            `json:"input"`
-	Output      float64            `json:"output"`
-	Extra       map[string]float64 `json:"extra"`
-	Matches     []PriceRuleMatch   `json:"matches"`
-	Missing     bool               `json:"missing"`
-	Conflict    bool               `json:"conflict"`
-	Diagnostics []string           `json:"diagnostics,omitempty"`
+	Input, Output     decimal.Decimal
+	Extra             map[string]decimal.Decimal
+	Matches           []PriceRuleMatch
+	Missing, Conflict bool
+	Diagnostics       []string
 }
 
-func (r PriceRuleResult) For(key string, prompt bool) float64 {
+func (r PriceRuleResult) For(key string, prompt bool) decimal.Decimal {
 	if v, ok := r.Extra[key]; ok {
 		return v
 	}
@@ -349,32 +361,49 @@ func validatePriceRateRules(r PriceRateRules) error {
 		}
 	}
 	// 所有可选组组合的保守上界；不允许有限字段相乘后变为 Inf。
-	for _, key := range append([]string{"input", "output"}, priceExtraKeys()...) {
+	for _, key := range append([]string{"input", "output"}, r.overriddenExtraKeys()...) {
 		prompt := key == "input" || ExtraKeyIsPrompt[key]
-		product := 1.0
+		product := unitRate
 		for _, group := range r.groups() {
 			largest := 1.0
 			for _, rule := range group.rules {
 				largest = math.Max(largest, rule.Multipliers.For(key, prompt))
 			}
-			product *= largest
+			product = multiplyRate(product, largest)
 		}
-		if math.IsInf(product, 0) {
+		if !product.Equal(unitRate) && math.IsInf(product.InexactFloat64(), 0) {
 			return errors.New("combined rate multipliers overflow")
 		}
 	}
 	return nil
 }
 
-func priceExtraKeys() []string {
-	keys := make([]string, 0, len(ExtraKeyIsPrompt))
-	for key := range ExtraKeyIsPrompt {
-		if key == config.UsageExtraInputAudioTranscription {
-			continue
-		}
-		keys = append(keys, key)
+var unitRate = decimal.NewFromInt(1)
+
+func multiplyRate(product decimal.Decimal, factor float64) decimal.Decimal {
+	if factor == 1 {
+		return product
 	}
-	slices.Sort(keys)
+	if product.Equal(unitRate) {
+		return decimal.NewFromFloat(factor)
+	}
+	return product.Mul(decimal.NewFromFloat(factor))
+}
+
+func (r PriceRateRules) overriddenExtraKeys() []string {
+	var keys []string
+	for _, group := range r.groups() {
+		for _, rule := range group.rules {
+			if len(rule.Multipliers.Extra) == 0 {
+				continue
+			}
+			for key := range ExtraKeyIsPrompt {
+				if _, ok := rule.Multipliers.extraFor(key); ok && !slices.Contains(keys, key) {
+					keys = append(keys, key)
+				}
+			}
+		}
+	}
 	return keys
 }
 
@@ -446,11 +475,7 @@ func priceConditionsOverlap(group string, a, b PriceRuleCondition) bool {
 
 // Evaluate 仅处理有限条件，不读取请求 JSON、系统当前时间或 provider 类型。
 func (r PriceRateRules) Evaluate(f PriceRuleFacts) PriceRuleResult {
-	result := PriceRuleResult{Input: 1, Output: 1, Extra: map[string]float64{}, Matches: []PriceRuleMatch{}}
-	keys := priceExtraKeys()
-	for _, key := range keys {
-		result.Extra[key] = 1
-	}
+	result := PriceRuleResult{Input: unitRate, Output: unitRate, Matches: []PriceRuleMatch{}}
 	if err := validatePriceRateRules(r); err != nil {
 		result.Missing = true
 		result.Diagnostics = []string{"billing_rate_rules_invalid"}
@@ -464,7 +489,17 @@ func (r PriceRateRules) Evaluate(f PriceRuleFacts) PriceRuleResult {
 	if f.ServiceTier == "" || f.ServiceTier == "auto" {
 		f.ServiceTier = "default"
 	}
+	keys := r.overriddenExtraKeys()
+	if len(keys) != 0 {
+		result.Extra = make(map[string]decimal.Decimal, len(keys))
+		for _, key := range keys {
+			result.Extra[key] = unitRate
+		}
+	}
 	for _, group := range r.groups() {
+		if len(group.rules) == 0 {
+			continue
+		}
 		var possible []PriceRateMultiplier
 		var matched *PriceRateRule
 		uncertain := false
@@ -501,20 +536,21 @@ func (r PriceRateRules) Evaluate(f PriceRuleFacts) PriceRuleResult {
 			// 能确定倍率但无法确定唯一规则，不伪造命中记录。
 			matched = nil
 		}
-		result.Input *= chosen.For("", true)
-		result.Output *= chosen.For("", false)
+		input, output := chosen.For("", true), chosen.For("", false)
+		result.Input = multiplyRate(result.Input, input)
+		result.Output = multiplyRate(result.Output, output)
 		for _, key := range keys {
-			result.Extra[key] *= chosen.For(key, ExtraKeyIsPrompt[key])
+			result.Extra[key] = multiplyRate(result.Extra[key], chosen.For(key, ExtraKeyIsPrompt[key]))
 		}
 		if matched != nil {
 			extra := map[string]float64{}
 			for key := range matched.Multipliers.Extra {
 				extra[key] = chosen.For(key, ExtraKeyIsPrompt[key])
 			}
-			result.Matches = append(result.Matches, PriceRuleMatch{Kind: group.name, ID: matched.ID, When: matched.When, InputMultiplier: chosen.For("", true), OutputMultiplier: chosen.For("", false), ExtraMultipliers: extra})
+			result.Matches = append(result.Matches, PriceRuleMatch{Kind: group.name, ID: matched.ID, When: matched.When, InputMultiplier: input, OutputMultiplier: output, ExtraMultipliers: extra})
 		}
 	}
-	if !slices.Contains([]string{"default", "flex", "fast", "priority"}, f.ServiceTier) {
+	if !slices.Contains([]string{"default", "flex", "fast", "priority", "ultrafast"}, f.ServiceTier) {
 		result.Diagnostics = append(result.Diagnostics, "billing_tier_unknown")
 	}
 	if f.Speed != "" && f.Speed != "fast" && f.Speed != "standard" {

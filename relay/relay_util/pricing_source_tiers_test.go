@@ -44,7 +44,7 @@ func TestSourceTierUpdatesReachActualTokenBilling(t *testing.T) {
 	if !ok {
 		t.Fatal("missing price")
 	}
-	q := &Quota{modelName: p.Model, price: *p, groupName: useQuotaTestGroup(t), groupRatio: 1, inputRatio: p.Input, outputRatio: p.Output}
+	q := &Quota{modelName: p.Model, price: *p, groupName: useQuotaTestGroup(t), groupRatio: 1}
 	got := mustEvaluateProviderQuota(t, q, &types.Usage{PromptTokens: 300000, ServiceTier: "default"})
 	if got != 1350000 {
 		t.Fatalf("got quota=%d; want source-consistent quota 1350000", got)

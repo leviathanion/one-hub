@@ -51,11 +51,12 @@ func (q *Quota) EvaluateProviderUsage(usage *types.Usage) UsageSettlementDecisio
 		actualModel = ""
 		serviceTier = ""
 	}
-	policy := q.resolveQuotaPricePolicy(actualModel, serviceTier, usage)
+	policy := q.resolveQuotaPricePolicy(actualModel, serviceTier)
 	return q.evaluateProviderUsageWithPolicy(usage, policy)
 }
 
-func (q *Quota) evaluateProviderUsageWithPolicy(usage *types.Usage, policy quotaPricePolicy) UsageSettlementDecision {
+func (q *Quota) evaluateProviderUsageWithPolicy(usage *types.Usage, policy *quotaPricePolicy) UsageSettlementDecision {
+	q.applyRateRules(policy, usage)
 	decision := UsageSettlementDecision{}
 	if usage.ProviderOperationUnits != nil && usage.AttributionConflict {
 		decision.Components = append(decision.Components,
@@ -70,7 +71,7 @@ func (q *Quota) evaluateProviderUsageWithPolicy(usage *types.Usage, policy quota
 				PriceComponentDecision{Name: "tokens", Status: PriceComponentNotApplicable},
 			)
 		} else {
-			perOperation := q.getTotalQuotaWithPolicyUnits(policy, 0, 0, nil)
+			perOperation := policy.operationQuota()
 			charge := saturatingMultiplyInt(perOperation, *usage.ProviderOperationUnits)
 			decision.Components = append(decision.Components,
 				PriceComponentDecision{Name: "operation_units", Status: PriceComponentPriceable, Charge: int64(charge), ProviderUnits: true},
@@ -83,38 +84,26 @@ func (q *Quota) evaluateProviderUsageWithPolicy(usage *types.Usage, policy quota
 	} else if policy.missing {
 		q.addBillingDiagnostic("price_policy_missing_at_settlement")
 		decision.Components = append(decision.Components, PriceComponentDecision{Name: "tokens", Status: PriceComponentMissingEvidence})
-	} else if policy.ruleStatus != "" {
-		decision.Components = append(decision.Components, PriceComponentDecision{Name: "tokens", Status: policy.ruleStatus})
+	} else if policy.rates.Conflict {
+		decision.Components = append(decision.Components, PriceComponentDecision{Name: "tokens", Status: PriceComponentConflictingEvidence})
+	} else if policy.rates.Missing {
+		decision.Components = append(decision.Components, PriceComponentDecision{Name: "tokens", Status: PriceComponentMissingEvidence})
 	} else if usage.HasProviderBaseUsage() {
 		tokenStatus, partitionAdjustment := assessTokenEvidenceForPrice(usage, policy)
-		if tokenStatus == PriceComponentConflictingEvidence {
-			q.addBillingDiagnostic("token_partition_conflict")
-			decision.Components = append(decision.Components, PriceComponentDecision{Name: "tokens", Status: tokenStatus})
-		} else if tokenStatus != PriceComponentPriceable {
-			q.addBillingDiagnostic("token_component_missing_evidence")
-			decision.Components = append(decision.Components, PriceComponentDecision{Name: "tokens", Status: tokenStatus})
-		} else {
-			var promptUnits, completionUnits float64
-			if policy.price.Type != model.TimesPriceType {
-				promptUnits, completionUnits = q.getComputeTokenUnitsByUsageWithPrice(usage, policy, partitionAdjustment)
-			}
-			if promptUnits < 0 || completionUnits < 0 || math.IsNaN(promptUnits) || math.IsNaN(completionUnits) {
-				q.addBillingDiagnostic("token_partition_conflict")
-				decision.Components = append(decision.Components, PriceComponentDecision{Name: "tokens", Status: PriceComponentConflictingEvidence})
-			} else {
-				charge := q.getTotalQuotaWithPolicyUnits(policy, promptUnits, completionUnits, nil)
-				if math.IsNaN(promptUnits) || math.IsInf(promptUnits, 0) || math.IsNaN(completionUnits) || math.IsInf(completionUnits, 0) {
-					// 计费沿用既有饱和处理；不可表示的审计基数不能让整条日志序列化失败。
-					q.settlementTokenBilling = nil
-					q.addBillingDiagnostic("token_billing_units_unrepresentable")
-				}
-				if q.settlementTokenBilling != nil {
-					q.settlementTokenBilling.InputUnits = promptUnits
-					q.settlementTokenBilling.OutputUnits = completionUnits
-				}
-				decision.Components = append(decision.Components, PriceComponentDecision{Name: "tokens", Status: PriceComponentPriceable, Charge: int64(charge), ProviderUnits: true})
+		var charge int
+		if tokenStatus == PriceComponentPriceable {
+			var ok bool
+			if charge, ok = q.tokenQuota(usage, policy, partitionAdjustment); !ok {
+				tokenStatus = PriceComponentConflictingEvidence
 			}
 		}
+		switch tokenStatus {
+		case PriceComponentConflictingEvidence:
+			q.addBillingDiagnostic("token_partition_conflict")
+		case PriceComponentMissingEvidence:
+			q.addBillingDiagnostic("token_component_missing_evidence")
+		}
+		decision.Components = append(decision.Components, PriceComponentDecision{Name: "tokens", Status: tokenStatus, Charge: int64(charge), ProviderUnits: tokenStatus == PriceComponentPriceable})
 	} else {
 		q.addBillingDiagnostic("token_component_missing_evidence")
 		decision.Components = append(decision.Components, PriceComponentDecision{Name: "tokens", Status: PriceComponentMissingEvidence})
@@ -170,7 +159,10 @@ func (q *Quota) evaluateProviderUsageWithPolicy(usage *types.Usage, policy quota
 		decision.Components = append(decision.Components, PriceComponentDecision{Name: componentName, Status: PriceComponentPriceable, Charge: int64(charge), ProviderUnits: true})
 	}
 
-	providerUnits := make(map[string]types.ExtraBilling)
+	if status := q.reconcileResponsesSearch(usage, policy.modelName); status != "" {
+		decision.Components = append(decision.Components, PriceComponentDecision{Name: "unit:" + types.APIToolTypeWebSearch, Status: status})
+	}
+	q.extraBillingData = nil
 	keys := make([]string, 0, len(usage.ExtraBilling))
 	for key := range usage.ExtraBilling {
 		keys = append(keys, key)
@@ -179,7 +171,8 @@ func (q *Quota) evaluateProviderUsageWithPolicy(usage *types.Usage, policy quota
 	for _, key := range keys {
 		billing := usage.ExtraBilling[key]
 		componentName := "unit:" + key
-		if usage.HasExtraBillingConflict(types.ResolveExtraBillingServiceType(key, billing)) {
+		serviceType := types.ResolveExtraBillingServiceType(key, billing)
+		if usage.HasExtraBillingConflict(serviceType) {
 			decision.Components = append(decision.Components, PriceComponentDecision{Name: componentName, Status: PriceComponentConflictingEvidence})
 			continue
 		}
@@ -193,7 +186,6 @@ func (q *Quota) evaluateProviderUsageWithPolicy(usage *types.Usage, policy quota
 			decision.Components = append(decision.Components, PriceComponentDecision{Name: componentName, Status: PriceComponentConflictingEvidence})
 			continue
 		}
-		serviceType := types.ResolveExtraBillingServiceType(key, billing)
 		billingType := types.ResolveExtraBillingType(key, billing)
 		price, diagnostic := getDefaultExtraServicePriceDecision(serviceType, policy.modelName, billingType)
 		if diagnostic != "" {
@@ -210,9 +202,11 @@ func (q *Quota) evaluateProviderUsageWithPolicy(usage *types.Usage, policy quota
 		}
 		charge := saturatingCeilToInt(float64(billing.CallCount) * price * q.effectiveQuotaPerUnit() * policy.groupRatio)
 		decision.Components = append(decision.Components, PriceComponentDecision{Name: componentName, Status: PriceComponentPriceable, Charge: int64(charge), ProviderUnits: true})
-		providerUnits[key] = billing
+		if q.extraBillingData == nil {
+			q.extraBillingData = make(map[string]ExtraBillingData)
+		}
+		q.extraBillingData[key] = ExtraBillingData{ServiceType: serviceType, Type: billingType, CallCount: billing.CallCount, Price: price}
 	}
-	q.getExtraBillingDataForModel(providerUnits, policy.modelName)
 
 	for _, component := range decision.Components {
 		if component.Status != PriceComponentPriceable || !component.ProviderUnits {
@@ -226,6 +220,59 @@ func (q *Quota) evaluateProviderUsageWithPolicy(usage *types.Usage, policy quota
 		}
 	}
 	return decision
+}
+
+// 所有流增量、终态和后台快照合并后，才用绝对次数替换两类搜索推断。
+func (q *Quota) reconcileResponsesSearch(usage *types.Usage, modelName string) PriceComponentStatus {
+	search := usage.ResponsesSearch
+	if search == (types.ResponsesSearchEvidence{}) {
+		return ""
+	}
+	service, other := types.APIToolTypeWebSearchPreview, types.APIToolTypeWebSearch
+	if search.GA && !search.Preview {
+		service, other = other, service
+	}
+	conflict := search.Conflict || usage.HasExtraBillingConflict(service) || usage.HasExtraBillingConflict(other)
+	var billing types.ExtraBilling
+	hasCurrent := usage.HasProviderExtraBilling(service)
+	if hasCurrent {
+		billing = usage.ExtraBilling[service]
+	}
+	if search.NumRequests != nil {
+		billing.CallCount = *search.NumRequests
+	} else if !conflict {
+		// 同一流的完成项已按身份累计。独立快照可能使用另一计数键，
+		// 两个累计视图取较大值，无汇总的混合声明沿用 preview 费率。
+		if !usage.HasProviderExtraBilling(other) {
+			return ""
+		}
+		inferred := usage.ExtraBilling[other]
+		if hasCurrent {
+			billing.CallCount = max(inferred.CallCount, billing.CallCount)
+		} else {
+			billing = inferred
+		}
+	}
+	for _, key := range []string{service, other} {
+		delete(usage.ExtraBilling, key)
+		delete(usage.ProviderExtraBilling, key)
+	}
+	if conflict {
+		q.addBillingDiagnostic("responses_web_search_conflict")
+		return PriceComponentConflictingEvidence
+	}
+	if billing.CallCount == 0 {
+		return PriceComponentNotApplicable
+	}
+	if search.NumRequests != nil && search.GA == search.Preview { // 无声明或混合声明
+		ga := getDefaultExtraServicePrice(types.APIToolTypeWebSearch, modelName, "")
+		if ga != getDefaultExtraServicePrice(types.APIToolTypeWebSearchPreview, modelName, "") {
+			q.addBillingDiagnostic("responses_web_search_price_ambiguous")
+			return PriceComponentMissingEvidence
+		}
+	}
+	usage.SetProviderExtraBilling(service, billing.Type, billing.CallCount)
+	return ""
 }
 
 func saturatingMultiplyInt(value, count int) int {

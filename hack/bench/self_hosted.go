@@ -481,10 +481,7 @@ func forwardResponsesStream(c *gin.Context, stream commonresponses.EventStream) 
 				return
 			}
 			stop, framingErr := framer.PushChunk(data, func(event string) (bool, error) {
-				if err := observer.ObserveEvent(event); err != nil {
-					return true, err
-				}
-				if err := stream.ObserveResponsesEvent(event); err != nil {
+				if err := observer.ObserveEventWithUsage(event, stream.ObserveResponsesEvent); err != nil {
 					return true, err
 				}
 				if first {

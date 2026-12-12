@@ -1,8 +1,10 @@
 package responses
 
 import (
-	"one-api/types"
+	"strings"
 	"testing"
+
+	"one-api/types"
 )
 
 func TestStreamObserverPreservesOpaqueResponseIdentity(t *testing.T) {
@@ -19,19 +21,30 @@ func TestStreamObserverPreservesOpaqueResponseIdentity(t *testing.T) {
 		t.Fatal("different raw ID was accepted as the observed response")
 	}
 }
+
 func TestToolBillingOpaqueIDsDoNotAlias(t *testing.T) {
-	first, _, err := responsesToolBillingIdentity(" Item ", &types.ResponsesOutput{ID: " Item "}, nil)
-	if err != nil {
-		t.Fatal(err)
+	tracker := &SearchUsageTracker{}
+	usage := &types.Usage{}
+	for _, id := range []string{" Item ", "Item"} {
+		item := &types.ResponsesOutput{ID: id, Type: types.InputTypeWebSearchCall, Status: "completed"}
+		if err := tracker.ObserveDone(usage, item, id, nil); err != nil {
+			t.Fatal(err)
+		}
 	}
-	second, _, err := responsesToolBillingIdentity("Item", &types.ResponsesOutput{ID: "Item"}, nil)
-	if err != nil {
-		t.Fatal(err)
+	if usage.ExtraBilling[types.APIToolTypeWebSearchPreview].CallCount != 2 {
+		t.Fatal("去重时合并了不同的搜索 ID")
 	}
-	if first.id == second.id {
-		t.Fatal("tool billing identities were normalized")
-	}
-	if _, _, err := responsesToolBillingIdentity("Item", &types.ResponsesOutput{ID: " Item "}, nil); err == nil {
-		t.Fatal("conflicting raw item IDs were merged")
+}
+
+func TestStreamUsageIndependentOfLifecycleProjection(t *testing.T) {
+	observer := NewStreamObserver()
+	raw := `data: {"type":"response.output_item.done","item":{"type":"web_search_call","status":"completed"},"future":` + strings.Repeat("[", 70) + "1" + strings.Repeat("]", 70) + "}"
+	var observed bool
+	err := observer.ObserveEventWithUsage(raw, func(event string) error {
+		observed = event == raw
+		return nil
+	})
+	if err != nil || !observed || observer.ObservedResponseID() != "" {
+		t.Fatalf("独立的用量观察失败，observed=%t err=%v", observed, err)
 	}
 }

@@ -36,6 +36,7 @@ import { useTranslation } from 'react-i18next';
 import ToggleButtonGroup from 'ui-component/ToggleButton';
 import Decimal from 'decimal.js';
 import { ExtraRatiosSelector } from './ExtraRatiosSelector';
+import { numericExtraRatios } from './extraRatiosState.mjs';
 import RateRulesEditor from './RateRulesEditor';
 import PriceRulesPreview from './PriceRulesPreview';
 import { rateRulesPayload, validateRateRules } from './rateRulesState.mjs';
@@ -241,14 +242,7 @@ const EditModal = ({
     setSubmitting(true);
     const draftVersion = draft?.baseVersion ?? expectedVersion;
 
-    // Ensure extra_ratios values are numbers
-    if (values.extra_ratios) {
-      const processedRatios = {};
-      Object.keys(values.extra_ratios).forEach((key) => {
-        processedRatios[key] = Number(values.extra_ratios[key]);
-      });
-      values.extra_ratios = processedRatios;
-    }
+    values = { ...values, extra_ratios: numericExtraRatios(values.extra_ratios) };
     if (Object.keys(validateRateRules(values.rate_rules)).length > 0) {
       setStatus({ success: false });
       setErrors({ general: t('pricing_edit.rateRules.invalid') });
@@ -675,7 +669,7 @@ const EditModal = ({
                 type: billingType,
                 input: Number(calculateRate((singleMode ? inputs : formProps.values).input)),
                 output: Number(calculateRate((singleMode ? inputs : formProps.values).output)),
-                extra_ratios: (singleMode ? inputs : formProps.values).extra_ratios || {},
+                extra_ratios: numericExtraRatios((singleMode ? inputs : formProps.values).extra_ratios),
                 rate_rules: value
               }}
             />

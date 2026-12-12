@@ -28,6 +28,18 @@ func SSELineContent(line string) string {
 	return strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
 }
 
+// SSECommentsOnly 仅允许 SSE 注释与空行，包括跨 chunk 的 CRLF 续行。
+func SSECommentsOnly(raw string) bool {
+	for raw != "" {
+		line, rest := SplitSSELine(raw)
+		if content := SSELineContent(line); content != "" && !strings.HasPrefix(content, ":") {
+			return false
+		}
+		raw = rest
+	}
+	return true
+}
+
 // SSEEventFramer is a protocol-neutral framing leaf. It preserves every byte
 // of a complete event while keeping lifecycle interpretation in the caller.
 // A split CRLF after a delivered event can emit its LF as a delimiter-only

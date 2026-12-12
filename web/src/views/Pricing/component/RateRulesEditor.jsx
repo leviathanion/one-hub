@@ -15,6 +15,7 @@ import {
   Typography
 } from '@mui/material';
 import { useTranslation } from 'react-i18next';
+import { isBlankExtraRatio } from './extraRatiosState.mjs';
 import {
   RATE_RULE_GROUPS,
   RATE_EXTRA_KEYS,
@@ -185,7 +186,7 @@ function ConditionEditor({ group, value = {}, onChange }) {
       multiple
       freeSolo
       fullWidth
-      options={key === 'speed' ? ['fast', 'standard'] : ['default', 'flex', 'priority', 'fast']}
+      options={key === 'speed' ? ['fast', 'standard'] : ['default', 'flex', 'priority', 'fast', 'ultrafast']}
       value={value[key] || []}
       onChange={(_, next) => set(key, next.length ? next : undefined)}
       renderInput={(params) => (
@@ -274,7 +275,13 @@ function MultiplierEditor({ value = {}, onChange }) {
   };
   const input = value.input ?? value.all ?? 1;
   const output = value.output ?? value.all ?? 1;
-  const side = (key) => (key.startsWith('output_') || key === 'reasoning_tokens' ? output : input);
+  const inheritedMultiplier = (key) => {
+    if (key === 'ttl_30m_tokens' || key === 'ttl_12h_tokens') {
+      const parent = value.extra_multipliers.cache_write_tokens;
+      return isBlankExtraRatio(parent) ? input : parent ?? input;
+    }
+    return key.startsWith('output_') || key === 'reasoning_tokens' ? output : input;
+  };
   return (
     <Stack spacing={1}>
       <TextField
@@ -310,7 +317,7 @@ function MultiplierEditor({ value = {}, onChange }) {
                   type="number"
                   inputProps={{ min: 0, step: 'any' }}
                   value={amount}
-                  helperText={tr('inherit', { value: side(key) })}
+                  helperText={tr('inherit', { value: inheritedMultiplier(key) })}
                   onChange={(event) => onChange({ ...value, extra_multipliers: { ...value.extra_multipliers, [key]: event.target.value } })}
                 />
                 <Button

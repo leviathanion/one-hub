@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"time"
 
@@ -18,12 +19,11 @@ import (
 	"one-api/model"
 	"one-api/providers"
 	providersBase "one-api/providers/base"
-	"one-api/providers/openai"
 	"one-api/relay/relay_util"
 	"one-api/types"
 )
 
-const backgroundEvidenceLimit = 64 << 10
+const backgroundEvidenceLimit = model.BackgroundResponseEvidenceMaxBytes
 
 // Only accounting evidence is durable. Neither generated output nor a price
 // catalogue is stored in the Task. The group identifies the current policy.
@@ -47,6 +47,7 @@ type backgroundUsageEvidence struct {
 	ExtraTokens         map[string]int                `json:"extra_tokens,omitempty"`
 	ExtraUnits          map[string]float64            `json:"extra_units,omitempty"`
 	ExtraBilling        map[string]types.ExtraBilling `json:"extra_billing,omitempty"`
+	ResponsesSearch     types.ResponsesSearchEvidence `json:"responses_search,omitzero"`
 	ProviderExtra       map[string]bool               `json:"provider_extra,omitempty"`
 	Diagnostics         map[string]bool               `json:"diagnostics,omitempty"`
 	Required            []string                      `json:"required,omitempty"`
@@ -58,12 +59,21 @@ type backgroundUsageEvidence struct {
 	OperationUnits      *int                          `json:"operation_units,omitempty"`
 }
 
-func captureBackgroundUsage(id string, u *types.Usage) *backgroundUsageEvidence {
+func captureUsageEvidence(id string, u *types.Usage) *backgroundUsageEvidence {
 	if u == nil {
 		return nil
 	}
-	return &backgroundUsageEvidence{Usage: *u, ResponseID: id, Model: u.ResponseModel, Tier: u.ServiceTier, Speed: u.Speed, Reported: u.ProviderReported, Fields: u.ProviderTokenFields, ExtraTokens: u.ExtraTokens, ExtraUnits: u.ExtraUsageUnits, ExtraBilling: u.ExtraBilling, ProviderExtra: u.ProviderExtraBilling, Diagnostics: u.BillingDiagnostics, Required: u.RequiredTokenExtraKeys, Partitions: u.TokenExtraEvidenceGroups, AttributionConflict: u.AttributionConflict, TokenConflict: u.ProviderTokenConflict, SpeedConflict: u.SpeedConflict, Independent: u.ProviderIndependentUsageUnits, OperationUnits: u.ProviderOperationUnits}
+	return &backgroundUsageEvidence{
+		Usage: *u, ResponseID: id, Model: u.ResponseModel, Tier: u.ServiceTier, Speed: u.Speed,
+		Reported: u.ProviderReported, Fields: u.ProviderTokenFields,
+		ExtraTokens: u.ExtraTokens, ExtraUnits: u.ExtraUsageUnits, ExtraBilling: u.ExtraBilling,
+		ResponsesSearch: u.ResponsesSearch, ProviderExtra: u.ProviderExtraBilling,
+		Diagnostics: u.BillingDiagnostics, Required: u.RequiredTokenExtraKeys, Partitions: u.TokenExtraEvidenceGroups,
+		AttributionConflict: u.AttributionConflict, TokenConflict: u.ProviderTokenConflict, SpeedConflict: u.SpeedConflict,
+		Independent: u.ProviderIndependentUsageUnits, OperationUnits: u.ProviderOperationUnits,
+	}
 }
+
 func (e *backgroundUsageEvidence) restore() *types.Usage {
 	if e == nil {
 		return &types.Usage{}
@@ -77,6 +87,7 @@ func (e *backgroundUsageEvidence) restore() *types.Usage {
 	u.ExtraTokens = e.ExtraTokens
 	u.ExtraUsageUnits = e.ExtraUnits
 	u.ExtraBilling = e.ExtraBilling
+	u.ResponsesSearch = e.ResponsesSearch
 	u.ProviderExtraBilling = e.ProviderExtra
 	u.BillingDiagnostics = e.Diagnostics
 	u.RequiredTokenExtraKeys = e.Required
@@ -165,12 +176,6 @@ func closeBackgroundWithoutHandle(parent context.Context, task *model.Task, reas
 	}
 }
 func acceptBackgroundResponse(parent context.Context, task *model.Task, id string) error {
-	if task.ProviderState == model.TaskProviderStateAccepted || task.ProviderState == model.TaskProviderStateClosed {
-		if model.TaskProviderID(task) != id {
-			return model.ErrResponseOwnerConflict
-		}
-		return nil
-	}
 	data := backgroundTaskData(task)
 	owner, err := model.NewBackgroundResponseOwner(id, task.UserId, task.TokenID, task.ChannelId, time.Now(), data.Store, task.ProviderNamespace, task.ProviderTaskScopeIncarnation)
 	if err != nil {
@@ -206,17 +211,14 @@ func (r *relayResponses) sendBackgroundResponse() (*types.OpenAIErrorWithStatusC
 			closeBackgroundWithoutHandle(r.c.Request.Context(), task, "submission outcome has no recoverable response id")
 		}
 	}()
-	var sink *backgroundObservationSink
-	defer func() { sink.Close() }()
-	observe := func(response *types.OpenAIResponsesResponses, usage *types.Usage) {
-		if sink == nil {
-			// 接受幂等重放后，Task 可能已替换为先前请求的持久 owner。
-			sink = newBackgroundObservationSink(r.c.Request.Context(), task.OwnerID)
-			r.c.Set(responsesBackgroundObserverDoneContextKey, sink.done)
-		}
-		sink.Submit(response, usage)
-	}
 	usage := &types.Usage{}
+	observe := func(response *types.OpenAIResponsesResponses) {
+		// 接受幂等重放后，Task 可能已替换为先前请求的持久 owner。
+		sink := newBackgroundObservationSink(r.c.Request.Context(), task.OwnerID)
+		r.c.Set(responsesBackgroundObserverDoneContextKey, sink.done)
+		sink.Submit(response, usage)
+		sink.Close()
+	}
 	r.provider.SetUsage(usage)
 	r.responsesRequest.Model = r.modelName
 	if r.responsesRequest.Stream {
@@ -230,28 +232,30 @@ func (r *relayResponses) sendBackgroundResponse() (*types.OpenAIErrorWithStatusC
 		if apiErr != nil {
 			return apiErr, true
 		}
+		observer := commonresponses.NewStreamObserver()
+		tracking := true
 		wrapped := commonresponses.NewEventStream(stream, func(event string) error {
-			payload, ok := commonresponses.SSEDataPayload(event)
-			if !ok {
-				return nil
-			}
-			observed, err := commonresponses.ObserveEventLifecycle([]byte(payload))
-			if err != nil || !commonresponses.IsResponseLifecycleEvent(observed.Type) || observed.Response == nil {
-				_ = stream.ObserveResponsesEvent(event)
-				return nil
-			}
-			if observed.Response.ID != "" {
-				if err := acceptBackgroundResponse(r.c.Request.Context(), task, observed.Response.ID); err != nil {
-					return err
-				}
-			}
-			_ = stream.ObserveResponsesEvent(event)
-			if task.ProviderState == model.TaskProviderStateAccepted {
-				observe(observed.Response, usage)
+			// 超限后仍交付原帧，由同一任务轮询结算。
+			if tracking && stream.ObserveResponsesEvent(event) != nil {
+				tracking = false
 			}
 			return nil
 		})
-		first, apiErr := responseNativeResponsesStreamClient(r.c, wrapped, commonresponses.NewStreamObserver())
+		accept := func(id string) *types.OpenAIErrorWithStatusCode {
+			if err := acceptBackgroundResponse(r.c.Request.Context(), task, id); err != nil {
+				return storedResponsesUnavailableError()
+			}
+			return nil
+		}
+		// 完整终态立即交给 Task。提前断流时保留已观察的快照，供轮询继续。
+		submit := func() {
+			if tracking && task.ProviderState == model.TaskProviderStateAccepted {
+				observe(observer.FinalResponse())
+				tracking = false
+			}
+		}
+		first, apiErr := responseResponsesStreamClient(r.c, wrapped, observer, accept, submit)
+		submit()
 		r.SetFirstResponseTime(first)
 		return apiErr, true
 	}
@@ -269,7 +273,7 @@ func (r *relayResponses) sendBackgroundResponse() (*types.OpenAIErrorWithStatusC
 		apiErr.UpstreamAccepted = true
 		return apiErr, true
 	}
-	observe(response, usage)
+	observe(response)
 	return responseJsonClient(r.c, response), true
 }
 
@@ -288,37 +292,20 @@ func observeBackgroundTask(parent context.Context, task *model.Task, response *t
 	if task == nil || task.ProviderState != model.TaskProviderStateAccepted || response == nil || response.ID != model.TaskProviderID(task) {
 		return
 	}
-	// A poll may have advanced the fence since an earlier frame on this
-	// connection. Refresh only live delivery observers; poll results keep the
-	// version they claimed before their read.
-	if provided != nil {
-		ctx, cancel := boundedResponsesLifecycleContext(context.WithoutCancel(parent))
-		current, err := model.GetBackgroundResponseTask(ctx, task.OwnerID)
-		cancel()
-		if err != nil || current.ProviderState != model.TaskProviderStateAccepted {
-			if err == nil {
-				*task = *current
-			}
-			return
-		}
-		*task = *current
-	}
 	data := backgroundTaskData(task)
 	usage := data.Evidence.restore()
 	incoming := provided
 	if incoming == nil {
 		incoming = &types.Usage{}
-		openai.ObserveStoredResponsesUsage(response, incoming)
+		commonresponses.ObserveStoredResponsesUsage(response, incoming)
 	}
 	usage = mergeBackgroundUsage(usage, incoming)
-	data.Evidence = captureBackgroundUsage(response.ID, usage)
-	data.Failures = 0
-	encoded, err := encodeBackgroundTaskData(data)
-	if err != nil {
-		logger.LogWarn(parent, err.Error())
-		return
+	if !types.ShouldBillResponsesImageGenerationResponse(response) {
+		clearBackgroundImageCharges(usage)
 	}
-	task.Data = encoded
+	data.Evidence = captureUsageEvidence(response.ID, usage)
+	data.Failures = 0
+	var err error
 	ctx, cancel := boundedResponsesLifecycleContext(context.WithoutCancel(parent))
 	defer cancel()
 	if backgroundTerminal(response.Status) {
@@ -332,6 +319,12 @@ func observeBackgroundTask(parent context.Context, task *model.Task, response *t
 		}
 		err = finalizeBackgroundTask(ctx, task, data)
 	} else {
+		encoded, encodeErr := encodeBackgroundTaskData(data)
+		if encodeErr != nil {
+			logger.LogWarn(parent, encodeErr.Error())
+			return
+		}
+		task.Data = encoded
 		_, err = model.SaveBackgroundResponseEvidence(ctx, task, time.Now().Add(model.TaskPollInterval))
 	}
 	if err != nil && !errors.Is(err, model.ErrTaskBillingState) {
@@ -343,8 +336,11 @@ func finalizeBackgroundTask(ctx context.Context, task *model.Task, data backgrou
 	c := backgroundTaskContext(ctx, task, data)
 	quota, err := relay_util.NewPricedQuota(c, data.Model, 0)
 	decision := relay_util.UsageSettlementDecision{}
-	if err == nil {
-		decision = quota.EvaluateProviderUsage(data.Evidence.restore())
+	if err == nil && data.Evidence != nil {
+		usage := data.Evidence.restore()
+		decision = quota.EvaluateProviderUsage(usage)
+		// 结算用汇总次数替换了推断值，持久化同一份用量。
+		data.Evidence = captureUsageEvidence(data.Evidence.ResponseID, usage)
 	}
 	action := "cancel"
 	if decision.Confirm {
@@ -373,8 +369,7 @@ func backgroundTaskContext(ctx context.Context, task *model.Task, data backgroun
 	return c
 }
 
-// Missing observations cannot erase earlier evidence. These are snapshots of
-// the same work, so tool counters merge by maximum, never by summation.
+// 快照都是同一任务的累计用量。图片含规格和预览数量，新图片快照整体替换旧规格。
 func mergeBackgroundUsage(previous, incoming *types.Usage) *types.Usage {
 	if previous == nil {
 		previous = &types.Usage{}
@@ -387,19 +382,36 @@ func mergeBackgroundUsage(previous, incoming *types.Usage) *types.Usage {
 		chosen, other = previous, incoming
 	}
 	merged := *chosen
-	commonresponses.MergeResponsesExtraBillingMax(&merged, other.ExtraBilling)
+	merged.ExtraBilling = maps.Clone(previous.ExtraBilling)
+	merged.ProviderExtraBilling = maps.Clone(previous.ProviderExtraBilling)
+	for key, bill := range incoming.ExtraBilling {
+		if types.ResolveExtraBillingServiceType(key, bill) == types.APIToolTypeImageGeneration {
+			clearBackgroundImageCharges(&merged)
+			break
+		}
+	}
+	commonresponses.MergeResponsesExtraBillingMax(&merged, incoming.ExtraBilling)
+	merged.ResponsesSearch.Merge(other.ResponsesSearch)
 	if merged.ProviderExtraBilling == nil {
 		merged.ProviderExtraBilling = make(map[string]bool)
 	}
-	for key, present := range other.ProviderExtraBilling {
-		if present {
-			merged.ProviderExtraBilling[key] = true
-		}
-	}
+	maps.Copy(merged.ProviderExtraBilling, incoming.ProviderExtraBilling)
 	merged.MergeBillingDiagnostics(other.BillingDiagnostics)
 	merged.MergeProviderAttribution(other.ResponseModel, other.ServiceTier)
 	merged.MergeProviderSpeed(other.Speed, other.SpeedConflict)
 	merged.AttributionConflict = merged.AttributionConflict || other.AttributionConflict
-	merged.ProviderTokenConflict = merged.ProviderTokenConflict || other.ProviderTokenConflict
+	// 分区冲突属于对应的绝对快照；较早的不完整分区不能否定新快照。
+	if !incoming.HasProviderBaseUsage() {
+		merged.ProviderTokenConflict = merged.ProviderTokenConflict || other.ProviderTokenConflict
+	}
 	return &merged
+}
+
+func clearBackgroundImageCharges(usage *types.Usage) {
+	for key, billing := range usage.ExtraBilling {
+		if types.ResolveExtraBillingServiceType(key, billing) == types.APIToolTypeImageGeneration {
+			delete(usage.ExtraBilling, key)
+			delete(usage.ProviderExtraBilling, key)
+		}
+	}
 }

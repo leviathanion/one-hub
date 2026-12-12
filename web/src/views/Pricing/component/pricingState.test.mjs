@@ -6,16 +6,60 @@ import {
   getAddedExtraRatioConfigs,
   getAvailableExtraRatioConfigs,
   getExtraRatioLabel,
+  numericExtraRatios,
   removeExtraRatio,
   updateExtraRatio
 } from './extraRatiosState.mjs';
 import { stablePricingJson } from './pricingComparison.mjs';
+import { RATE_EXTRA_KEYS, rateRulesPayload, validateRateRules } from './rateRulesState.mjs';
 
 const configSource = await readFile(new URL('./config.js', import.meta.url), 'utf8');
 const { extraRatiosConfig } = await import(`data:text/javascript;charset=utf-8,${encodeURIComponent(configSource)}`);
 
 test('价格策略分组键不受对象键顺序影响', () => {
   assert.equal(stablePricingJson({ b: 2, a: { y: 2, x: 1 } }), stablePricingJson({ a: { x: 1, y: 2 }, b: 2 }));
+});
+
+test('OpenAI TTL 分项同时支持输入价、条件倍率及可读标签', async () => {
+  const ratios = { ttl_30m_tokens: '0', ttl_12h_tokens: '2.75' };
+  assert.equal(numericExtraRatios(undefined), undefined);
+  assert.deepEqual(numericExtraRatios({}), {});
+  assert.deepEqual(numericExtraRatios(ratios), { ttl_30m_tokens: 0, ttl_12h_tokens: 2.75 });
+  for (const key of Object.keys(ratios)) {
+    assert.equal(extraRatiosConfig.find((item) => item.key === key)?.isPrompt, true);
+    assert.ok(RATE_EXTRA_KEYS.includes(key));
+    for (const locale of ['zh_CN', 'zh_HK', 'ja_JP', 'en_US']) {
+      const content = await readFile(new URL(`../../../i18n/locales/${locale}.json`, import.meta.url), 'utf8');
+      const { modelpricePage, pricing_edit, logPage } = JSON.parse(content);
+      assert.match(modelpricePage[key], /cache_write_tokens/);
+      assert.ok(pricing_edit.rateRules.meters[key]);
+      assert.ok(logPage.quotaDetail.tokenKinds[key]);
+    }
+  }
+});
+
+test('清空 TTL 倍率保留可编辑草稿，基础价与条件规则都省略空分项并保留显式零', () => {
+  const draft = updateExtraRatio({ cache_write_tokens: '1.25', ttl_30m_tokens: 3, ttl_12h_tokens: '0' }, 'ttl_30m_tokens', '');
+  const expected = { cache_write_tokens: 1.25, ttl_12h_tokens: 0 };
+  assert.deepEqual(numericExtraRatios(draft), expected);
+  assert.deepEqual(numericExtraRatios({ ttl_30m_tokens: '' }), {});
+  const rules = {
+    version: 2,
+    service_tier: [{ id: 'flex', when: { service_tier: ['flex'] }, multipliers: { input: 2, extra_multipliers: draft } }]
+  };
+  assert.deepEqual(validateRateRules(rules), {});
+  for (const explicit of [true, false]) {
+    assert.deepEqual(rateRulesPayload(rules, explicit).service_tier[0].multipliers.extra_multipliers, expected);
+  }
+  assert.equal(draft.ttl_30m_tokens, '');
+  assert.deepEqual(numericExtraRatios(updateExtraRatio(draft, 'ttl_30m_tokens', '2.5')), { ...expected, ttl_30m_tokens: 2.5 });
+});
+
+test('条件倍率仍拒绝未知分项、负数和非法数值', () => {
+  for (const extra of [{ unknown: '' }, { ttl_30m_tokens: -1 }, { ttl_12h_tokens: null }, { ttl_30m_tokens: 'invalid' }]) {
+    const rules = { version: 2, schedule: { rules: [{ id: 'night', when: {}, multipliers: { extra_multipliers: extra } }] } };
+    assert.throws(() => rateRulesPayload(rules, true), /invalid values/);
+  }
 });
 
 test('cache_write_tokens 与 cache_creation_input_tokens 是两个独立的扩展倍率配置', () => {

@@ -346,7 +346,7 @@ func (a *ResponsesWSSessionActor) observeParallelDownstream(event ResponsesWSEve
 	if event.Frame.Kind() == responsesws.FrameKindText && json.Unmarshal(payload, &object) == nil {
 		_ = json.Unmarshal(object["type"], &eventType)
 	}
-	id := responsesWSPayloadResponseID(payload)
+	id, resourceID := responsesws.ProviderResponseIDs(payload)
 	work := a.observation.byResponse(id)
 	if eventType == "response.created" {
 		work = a.bindObservedResponse(object, id)
@@ -367,12 +367,9 @@ func (a *ResponsesWSSessionActor) observeParallelDownstream(event ResponsesWSEve
 	}
 	if attempt != nil {
 		attempt.MarkFirstProviderResponse(event.ReceivedAt)
-		_ = attempt.ObserveResponsesStreamPayload(payload) // component diagnostics do not govern raw delivery
+		_ = attempt.ObserveResponsesStreamPayload(payload, classified) // component diagnostics do not govern raw delivery
 		if responsesWSProviderResponseIDsAgree(id, event.ResponseID) && (event.Usage == nil || responsesWSProviderResponseIDsAgree(id, event.Usage.ResponseID)) {
 			mergeResponsesWSAttachedFrameUsage(attempt.Usage, classified, event.Usage)
-		}
-		if classified.Response != nil {
-			mergeResponsesWSTerminalResponse(attempt.Usage, classified.Response, &attempt.imageGenerationTracker)
 		}
 		if terminal && !classified.Malformed {
 			attempt.MarkCompleted(event.ReceivedAt)
@@ -381,16 +378,12 @@ func (a *ResponsesWSSessionActor) observeParallelDownstream(event ResponsesWSEve
 	}
 	// Even unattributable billing has an authenticated connection owner. Persist
 	// the resource before its first delivery; do not infer a work or price from it.
-	var resource struct {
-		ID string `json:"id"`
-	}
-	_ = json.Unmarshal(object["response"], &resource)
-	if (eventType == "response.created" || terminal) && resource.ID != "" {
-		if attempt != nil && attempt.SeenProviderResponseID == resource.ID {
-			if !a.ensureProviderResponseDelivery(attempt, event) {
+	if (eventType == "response.created" || terminal) && resourceID != "" {
+		if attempt != nil && attempt.SeenProviderResponseID == resourceID {
+			if !a.ensureProviderResponseDelivery(attempt, resourceID) {
 				return
 			}
-		} else if apiErr := persistStoredResponseOwner(a.Context(), resource.ID, a.upstream.channelID); apiErr != nil {
+		} else if apiErr := persistStoredResponseOwner(a.Context(), resourceID, a.upstream.channelID); apiErr != nil {
 			a.writeProxyLocal(responsesWSErrorFromOpenAI(apiErr))
 			a.close("responses_owner_persist_failed")
 			return

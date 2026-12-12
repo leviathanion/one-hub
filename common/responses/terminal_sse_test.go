@@ -14,6 +14,9 @@ func TestTerminalSSEClassificationPreservesTypeFieldIdentity(t *testing.T) {
 		{"data: {\r\ndata: \"type\":\"response.incomplete\"}\r\n\r\n", true},
 		{"data: {\"type\":\"response.failed\"}\r\r", true},
 		{"data: {\"type\":\"error\"}\n\n", true},
+		{"event: error\rdata: {\"code\":\"upstream_error\"}\r\r", true},
+		{"data: {\"error\":{\"message\":\"try later\"}}\n\n", true},
+		{"event: error\nevent: future\ndata: {\"type\":\"response.future\",\"error\":{}}\n\n", false},
 		{"data: [DONE]\n\n", true},
 	} {
 		t.Run(test.event, func(t *testing.T) {

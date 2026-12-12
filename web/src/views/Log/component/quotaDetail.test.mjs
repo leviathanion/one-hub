@@ -213,6 +213,65 @@ test('DeepSeek 与 Claude 缓存用量沿用同一分解，不忽略缓存折扣
   assert.equal(claude[0].amount, 15);
 });
 
+test('OpenAI 缓存写入按 30 分钟和 12 小时拆分，不增加输入总量', () => {
+  const [input] = getBillingCostRows({
+    prompt_tokens: 100,
+    completion_tokens: 0,
+    metadata: {
+      input_ratio: 1,
+      ttl_30m_tokens: 40,
+      ttl_30m_tokens_ratio: 1.25,
+      ttl_12h_tokens: 20,
+      ttl_12h_tokens_ratio: 2.5
+    }
+  });
+  assert.equal(input.amount, 140);
+  assert.deepEqual(
+    input.adjustments.map(({ key }) => key),
+    ['ttl_30m_tokens', 'ttl_12h_tokens']
+  );
+});
+
+test('已按条件计价的 TTL 浮层与明细共用分组后单价，不从基础倍率推算调整量', () => {
+  for (const [effective, units] of [
+    [8.25, 825],
+    [0, 0],
+    [5.5, 550],
+    [undefined, 825]
+  ]) {
+    const item = {
+      prompt_tokens: 100,
+      completion_tokens: 0,
+      metadata: {
+        group_ratio: 0.5,
+        input_ratio: 2,
+        ttl_12h_tokens: 100,
+        ttl_12h_tokens_ratio: 2.75,
+        effective_extra_ratios: { ttl_12h_tokens: effective },
+        token_billing: {
+          units_include_rules: true,
+          status: 'priceable',
+          base_input_ratio: 1,
+          base_output_ratio: 1,
+          input_units: units,
+          output_units: 0,
+          charge: Math.ceil(units / 2),
+          rules: [{ kind: 'service_tier', input_multiplier: 2, output_multiplier: 1 }]
+        }
+      }
+    };
+    const breakdown = calculateTokenBreakdown(item);
+    assert.equal(breakdown.show, true);
+    assert.equal(breakdown.totalInputTokens, units);
+    assert.deepEqual(breakdown.tokenDetails, [
+      { key: 'ttl_12h_tokens', bucket: 'input', value: 100, ratio: effective === undefined ? null : effective / 2 }
+    ]);
+    const [input] = getBillingCostRows(item);
+    assert.deepEqual(input.adjustments, breakdown.tokenDetails);
+    assert.equal(input.amount, units / 2);
+  }
+});
+
 test('工具单价只应用分组优惠，不叠加 long-context 或 fast', () => {
   const item = recordedLog();
   item.metadata.extra_billing = { web_search: { service_type: 'web_search', type: '', price: 0.01, call_count: 2 } };

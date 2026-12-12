@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"one-api/common/providerresponse"
+	"one-api/common/requester"
 
 	"github.com/gin-gonic/gin"
 )
@@ -60,6 +61,71 @@ func TestAudioSSEProviderErrorIsSanitizedAndRenderedOnce(t *testing.T) {
 		if strings.Contains(body, secret) {
 			t.Fatalf("audio SSE leaked %q: %q", secret, body)
 		}
+	}
+}
+
+func TestNativeMediaSSELeadingBOMErrorIsRedactedOnce(t *testing.T) {
+	const credential = "synthetic-opaque-media-key"
+	const diagnostic = `{"message":"rejected ` + credential + `","code":"upstream_failed"}`
+	const dataError = "data: {\"type\":\"error\",\"error\":" + diagnostic + "}\r\n\r\n"
+	for _, test := range []struct {
+		name      string
+		operation providerresponse.Operation
+		event     string
+		truncated bool
+	}{
+		{"speech", providerresponse.OperationBinaryDownload, dataError, false},
+		{"transcription", providerresponse.OperationAudioTranscription, "event: error\ndata: " + diagnostic + "\n\n", false},
+		{"image read failure", providerresponse.OperationUnknown, dataError, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(recorder)
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+			req := httptest.NewRequest(http.MethodPost, "/", nil)
+			req.Header.Set("Authorization", "Bearer "+credential)
+			wire := requester.SSEUTF8BOM + test.event + ": tail\n\n"
+			reader := strings.NewReader(wire)
+			var body io.Reader = reader
+			if test.truncated {
+				body = &audioSSEFailingReader{wire: reader}
+			}
+			response := &http.Response{Request: req, StatusCode: http.StatusOK, Body: io.NopCloser(body)}
+			_, apiErr := responseNativeSSEClient(ctx, response, test.operation)
+			if apiErr == nil || !apiErr.UpstreamAccepted || !ctx.GetBool(streamErrorAlreadyRenderedContextKey) {
+				t.Errorf("未标记已交付的上游错误 %v", apiErr)
+			} else if !test.truncated && apiErr.Code != "upstream_failed" {
+				t.Errorf("上游错误码变为 %v", apiErr.Code)
+			}
+			if got, want := recorder.Body.String(), strings.Replace(wire, credential, "[redacted]", 1); got != want {
+				t.Errorf("错误事件交付不符 got=%q want=%q", got, want)
+			}
+		})
+	}
+}
+
+func TestNativeMediaSSEIgnoresOnlyOneInitialBOM(t *testing.T) {
+	const bom = requester.SSEUTF8BOM
+	const usage = `{"type":"speech.audio.done","usage":{"output_tokens":5}}`
+	const unknown = bom + "data: {\"type\":\"error\",\"error\":{\"access_token\":\"opaque\"}}\n\n"
+	for _, test := range []struct{ name, wire, want string }{
+		{"usage then unknown field", bom + "data: " + usage + "\n\n" + unknown, usage},
+		{"two leading markers", bom + unknown, ""},
+		{"after comment", ": ping\n\n" + unknown, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(recorder)
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/speech", nil)
+			response := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(test.wire))}
+			var observed string
+			_, apiErr := responseNativeSSEClient(ctx, response, providerresponse.OperationBinaryDownload, func(payload []byte) {
+				observed += string(payload)
+			})
+			if apiErr != nil || observed != test.want || recorder.Body.String() != test.wire {
+				t.Fatalf("流首标记处理错误 observed=%q wire=%q err=%v", observed, recorder.Body.String(), apiErr)
+			}
+		})
 	}
 }
 

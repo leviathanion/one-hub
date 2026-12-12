@@ -1,5 +1,15 @@
 const hasRatio = (value, key) => Object.prototype.hasOwnProperty.call(value || {}, key);
 
+export const isBlankExtraRatio = (value) => typeof value === 'string' && value.trim() === '';
+
+export const numericExtraRatios = (ratios) =>
+  ratios &&
+  Object.fromEntries(
+    Object.entries(ratios)
+      .filter(([, value]) => !isBlankExtraRatio(value))
+      .map(([key, value]) => [key, Number(value)])
+  );
+
 export const getExtraRatioLabel = (t, key) => t(`modelpricePage.${key}`, { defaultValue: key });
 
 export const getAvailableExtraRatioConfigs = (configs, value = {}) => configs.filter(({ key }) => !hasRatio(value, key));

@@ -37,6 +37,22 @@ func TestErrorRedactionOnlyChangesDiagnosticValues(t *testing.T) {
 	}
 }
 
+func TestDeclaredErrorPreservesExtensionsOutsideNestedDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		raw      string
+		sanitize func([]byte, ...string) ([]byte, bool)
+	}{
+		{`{"type":"error","event_id":"evt_a","error":{"code":"invalid_request","message":"rejected provider-secret"},"metadata":{"token":"budget-label","project_id":"client-draft"},"future":1e999}`, SanitizeErrorPayload},
+		{`{"message":"provider-secret","response":{"error":{"message":"provider-secret"},"output":[{"text":"unchanged"}],"metadata":{"token":"budget-label"}},"account_id":"private","future":{"project_id":"client-draft"}}`, SanitizeErrorResponse},
+	} {
+		want := strings.NewReplacer("provider-secret", "[redacted]", "private", "[redacted]").Replace(tc.raw)
+		safe, changed := tc.sanitize([]byte(tc.raw), "provider-secret", "unchanged")
+		if !changed || string(safe) != want {
+			t.Fatalf("嵌套错误的脱敏范围不正确\n期望 %s\n实际 %s", want, safe)
+		}
+	}
+}
+
 func TestErrorRedactionBestEffortFallback(t *testing.T) {
 	for _, raw := range []string{
 		`{"error":{"message":"provider-secret","message":"again"}}`,
@@ -58,6 +74,24 @@ func TestErrorRedactionKnownFlatErrorAndProtocolExtensions(t *testing.T) {
 	want := `{ "code":{"detail":"provider-secret"}, "type":"invalid_request_error","message":"[redacted]", "details":{"access_token":"[redacted]"},"param":"session","future":1e999 }`
 	if !changed || string(safe) != want {
 		t.Fatalf("已知错误改写错误: %s", safe)
+	}
+}
+
+func TestStreamErrorRedactsMessageAlongsideHTTPDiagnostics(t *testing.T) {
+	raw := `{"type":"error","code":"invalid_api_key","message":"rejected provider-secret","response":{"status":401,"headers":{"retry-after":"30"}},"future":1e999}`
+	for _, tc := range []struct {
+		payload  string
+		sanitize func([]byte, ...string) ([]byte, bool)
+	}{
+		{raw, SanitizeErrorPayload},
+		{strings.Replace(raw, `"type":"error",`, "", 1), SanitizeErrorResponse},
+		{`{"response":{"status":429},"message":"provider-secret","details":{"access_token":"private"},"type":"error"}`, SanitizeErrorPayload},
+	} {
+		want := strings.NewReplacer("provider-secret", "[redacted]", "private", "[redacted]").Replace(tc.payload)
+		got, changed := tc.sanitize([]byte(tc.payload), "provider-secret")
+		if !changed || string(got) != want {
+			t.Fatalf("附带 HTTP 诊断的错误未正确脱敏 %s", got)
+		}
 	}
 }
 

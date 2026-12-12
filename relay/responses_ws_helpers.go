@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"one-api/common/logger"
 	commonresponses "one-api/common/responses"
@@ -215,15 +216,8 @@ func mergeProjectedResponsesWSUsageEvent(usage *types.Usage, event *types.UsageE
 		usage.CompletionTokensDetails.Merge(&event.OutputTokenDetails)
 		usage.ExtraTokens = mergeIntMaps(usage.ExtraTokens, event.ExtraTokens)
 	}
-	if len(event.ExtraUsageUnits) > 0 {
-		if usage.ExtraUsageUnits == nil {
-			usage.ExtraUsageUnits = make(map[string]float64, len(event.ExtraUsageUnits))
-		}
-		for key, value := range event.ExtraUsageUnits {
-			usage.ExtraUsageUnits[key] += value
-		}
-	}
-	markResponsesWSIndependentUsageEvidence(usage, event.ProviderIndependentUsageUnits)
+	mergeResponsesWSIndependentUsageUnits(usage, event.ExtraUsageUnits, event.ProviderIndependentUsageUnits)
+	usage.ResponsesSearch.Merge(event.ResponsesSearch)
 	usage.MergeExtraBilling(event.ExtraBilling)
 	if usage.ProviderExtraBilling == nil && len(event.ProviderExtraBilling) > 0 {
 		usage.ProviderExtraBilling = make(map[string]bool)
@@ -239,191 +233,67 @@ func mergeProjectedResponsesWSUsageEvent(usage *types.Usage, event *types.UsageE
 	usage.MergeProviderSpeed(event.Speed, event.SpeedConflict)
 }
 
-func markResponsesWSIndependentUsageEvidence(usage *types.Usage, providerEvidence map[string]bool) {
-	if usage == nil || len(providerEvidence) == 0 {
-		return
-	}
-	if usage.ProviderIndependentUsageUnits == nil {
-		usage.ProviderIndependentUsageUnits = make(map[string]bool, len(providerEvidence))
-	}
+func mergeResponsesWSIndependentUsageUnits(usage *types.Usage, units map[string]float64, providerEvidence map[string]bool) {
 	for key, present := range providerEvidence {
 		if !present {
 			continue
 		}
+		if usage.ProviderIndependentUsageUnits == nil {
+			usage.ProviderIndependentUsageUnits = make(map[string]bool, len(providerEvidence))
+		}
 		usage.ProviderIndependentUsageUnits[key] = true
-	}
-}
-
-func mergeResponsesWSIndependentUsageUnits(usage *types.Usage, units map[string]float64, providerEvidence map[string]bool) {
-	markResponsesWSIndependentUsageEvidence(usage, providerEvidence)
-	for key, present := range providerEvidence {
-		value, exists := units[key]
-		if !present || !exists {
-			continue
+		if value, exists := units[key]; exists {
+			if usage.ExtraUsageUnits == nil {
+				usage.ExtraUsageUnits = make(map[string]float64, len(providerEvidence))
+			}
+			usage.ExtraUsageUnits[key] += value
 		}
-		if usage.ExtraUsageUnits == nil {
-			usage.ExtraUsageUnits = make(map[string]float64)
-		}
-		usage.ExtraUsageUnits[key] += value
 	}
 }
 
-func mergeResponsesWSResponsesUsage(usage *types.Usage, responseUsage *types.ResponsesUsage) {
-	if usage == nil || responseUsage == nil {
-		return
-	}
-	if responseUsage.InputTokens > 0 {
-		usage.PromptTokens = responseUsage.InputTokens
-	}
-	if responseUsage.OutputTokens > 0 {
-		usage.CompletionTokens = responseUsage.OutputTokens
-	}
-	if responseUsage.TotalTokens > 0 {
-		usage.TotalTokens = responseUsage.TotalTokens
-	}
-	if responseUsage.InputTokensDetails != nil {
-		overwritePositiveInt(&usage.PromptTokensDetails.AudioTokens, responseUsage.InputTokensDetails.AudioTokens)
-		overwritePositiveInt(&usage.PromptTokensDetails.CachedTokens, responseUsage.InputTokensDetails.CachedTokens)
-		overwritePositiveInt(&usage.PromptTokensDetails.CacheWriteTokens, responseUsage.InputTokensDetails.CacheWriteTokens)
-		overwritePositiveInt(&usage.PromptTokensDetails.TextTokens, responseUsage.InputTokensDetails.TextTokens)
-		overwritePositiveInt(&usage.PromptTokensDetails.ImageTokens, responseUsage.InputTokensDetails.ImageTokens)
-	}
-	if responseUsage.OutputTokensDetails != nil {
-		overwritePositiveInt(&usage.CompletionTokensDetails.ReasoningTokens, responseUsage.OutputTokensDetails.ReasoningTokens)
-	}
-	if responseUsage.ProviderReported {
-		usage.MarkProviderReported()
-	}
-}
-
-func overwritePositiveInt(dst *int, src int) {
-	if dst != nil && src > 0 {
-		*dst = src
-	}
-}
-
-func mergeResponsesWSTerminalResponse(usage *types.Usage, response *types.OpenAIResponsesResponses, imageTrackers ...*commonresponses.ImageGenerationStreamTracker) {
-	if usage == nil || response == nil {
-		return
-	}
-	mergeResponsesWSResponsesUsage(usage, response.Usage)
-	usage.MergeProviderAttribution(response.Model, response.ServiceTier)
-	response.ApplyUsageAttribution(usage)
-	// Terminal response output is the fallback source for Responses tool billing.
-	// Provider UsageEvents can already contain the same charges, so merge by max
-	// count per normalized key rather than adding and risking double billing.
-	extraBilling, diagnostics := responsesWSTerminalExtraBilling(response, firstResponsesWSImageTracker(imageTrackers))
-	usage.ExtraBilling = mergeExtraBillingMapsMax(usage.ExtraBilling, extraBilling)
-	for key, billing := range extraBilling {
-		usage.MarkProviderExtraBilling(key, billing)
-	}
-	usage.MergeBillingDiagnostics(diagnostics)
-}
-
-func responsesWSTerminalUsageSnapshot(response *types.OpenAIResponsesResponses, imageTrackers ...*commonresponses.ImageGenerationStreamTracker) *types.Usage {
-	if response == nil || response.Usage == nil {
+// 终态 usage 是绝对快照，只有缺少整个 usage 时才沿用累计 token。
+// 工具和独立计费单位可由先前的事件单独提供。
+func mergeResponsesWSTerminalResponse(observed *types.Usage, response *types.OpenAIResponsesResponses, tracker *commonresponses.ImageGenerationStreamTracker) *types.Usage {
+	if observed == nil || response == nil {
 		return nil
 	}
-	// Terminal exact settlement uses the provider terminal usage snapshot as
-	// the authority. Accumulated observed usage remains useful for no-terminal
-	// settlement and diagnostics, but must not inflate or overwrite exact
-	// terminal billing.
-	usage := response.Usage.ToOpenAIUsage()
-	response.ApplyUsageAttribution(usage)
-	extraBilling, diagnostics := responsesWSTerminalExtraBilling(response, firstResponsesWSImageTracker(imageTrackers))
-	usage.ExtraBilling = mergeExtraBillingMapsMax(usage.ExtraBilling, extraBilling)
-	for key, billing := range extraBilling {
-		usage.MarkProviderExtraBilling(key, billing)
+	response.Usage.MarkProviderReported()
+	terminal := &types.Usage{}
+	commonresponses.ApplyResponsesUsageWithImageTracker(terminal, response, tracker)
+	observed.MergeProviderAttribution(terminal.ResponseModel, terminal.ServiceTier)
+	observed.AttributionConflict = observed.AttributionConflict || terminal.AttributionConflict
+	observed.ProviderTokenConflict = observed.ProviderTokenConflict || terminal.ProviderTokenConflict
+	observed.MergeBillingDiagnostics(terminal.BillingDiagnostics)
+	observed.ResponsesSearch.Merge(terminal.ResponsesSearch)
+	commonresponses.MergeResponsesExtraBillingMax(observed, terminal.ExtraBilling)
+	for key, billing := range terminal.ExtraBilling {
+		observed.MarkProviderExtraBilling(key, billing)
 	}
-	usage.MergeBillingDiagnostics(diagnostics)
-	return usage
-}
-
-func firstResponsesWSImageTracker(trackers []*commonresponses.ImageGenerationStreamTracker) *commonresponses.ImageGenerationStreamTracker {
-	for _, tracker := range trackers {
-		if tracker != nil {
-			return tracker
-		}
-	}
-	return nil
-}
-
-func responsesWSTerminalExtraBilling(response *types.OpenAIResponsesResponses, imageTracker *commonresponses.ImageGenerationStreamTracker) (map[string]types.ExtraBilling, map[string]bool) {
-	if imageTracker == nil {
-		return types.GetResponsesExtraBilling(response), types.GetResponsesBillingDiagnostics(response)
-	}
-	usage := &types.Usage{}
-	imageTracker.ApplyExtraBilling(response, usage)
-	return usage.ExtraBilling, usage.BillingDiagnostics
-}
-
-func cloneResponsesWSUsage(usage *types.Usage) *types.Usage {
-	if usage == nil {
+	if response.Usage == nil {
 		return nil
 	}
-	cloned := &types.Usage{
-		PromptTokens:            usage.PromptTokens,
-		CompletionTokens:        usage.CompletionTokens,
-		TotalTokens:             usage.TotalTokens,
-		PromptTokensDetails:     usage.PromptTokensDetails,
-		CompletionTokensDetails: usage.CompletionTokensDetails,
-		ResponseModel:           usage.ResponseModel,
-		ServiceTier:             usage.ServiceTier,
-		Speed:                   usage.Speed,
-		SpeedConflict:           usage.SpeedConflict,
-		ProviderReported:        usage.ProviderReported,
-		AttributionConflict:     usage.AttributionConflict,
-		ProviderTokenConflict:   usage.ProviderTokenConflict,
-		BillingDiagnostics:      make(map[string]bool, len(usage.BillingDiagnostics)),
+	observed.PromptTokens = terminal.PromptTokens
+	observed.CompletionTokens = terminal.CompletionTokens
+	observed.TotalTokens = terminal.TotalTokens
+	observed.PromptTokensDetails = terminal.PromptTokensDetails
+	observed.CompletionTokensDetails = terminal.CompletionTokensDetails
+	observed.ExtraTokens = maps.Clone(terminal.ExtraTokens)
+	observed.ProviderTokenFields = maps.Clone(terminal.ProviderTokenFields)
+	observed.ProviderReported = terminal.ProviderReported
+
+	terminal.ExtraBilling = maps.Clone(observed.ExtraBilling)
+	terminal.ProviderExtraBilling = maps.Clone(observed.ProviderExtraBilling)
+	terminal.ResponsesSearch = observed.ResponsesSearch
+	terminal.BillingDiagnostics = maps.Clone(observed.BillingDiagnostics)
+	terminal.AttributionConflict = observed.AttributionConflict
+	terminal.ProviderTokenConflict = observed.ProviderTokenConflict
+	terminal.MergeProviderAttribution(observed.ResponseModel, observed.ServiceTier)
+	terminal.MergeProviderSpeed(observed.Speed, observed.SpeedConflict)
+	mergeResponsesWSIndependentUsageUnits(terminal, observed.ExtraUsageUnits, observed.ProviderIndependentUsageUnits)
+	if observed.ProviderOperationUnits != nil {
+		terminal.ProviderOperationUnits = new(*observed.ProviderOperationUnits)
 	}
-	if usage.ProviderOperationUnits != nil {
-		cloned.ProviderOperationUnits = new(int)
-		*cloned.ProviderOperationUnits = *usage.ProviderOperationUnits
-	}
-	if len(usage.ProviderTokenFields) > 0 {
-		cloned.ProviderTokenFields = make(map[string]bool, len(usage.ProviderTokenFields))
-		for key, value := range usage.ProviderTokenFields {
-			cloned.ProviderTokenFields[key] = value
-		}
-	}
-	cloned.RequiredTokenExtraKeys = append([]string(nil), usage.RequiredTokenExtraKeys...)
-	if len(usage.ProviderExtraBilling) > 0 {
-		cloned.ProviderExtraBilling = make(map[string]bool, len(usage.ProviderExtraBilling))
-		for key, value := range usage.ProviderExtraBilling {
-			cloned.ProviderExtraBilling[key] = value
-		}
-	}
-	if len(usage.ProviderIndependentUsageUnits) > 0 {
-		cloned.ProviderIndependentUsageUnits = make(map[string]bool, len(usage.ProviderIndependentUsageUnits))
-		for key, value := range usage.ProviderIndependentUsageUnits {
-			cloned.ProviderIndependentUsageUnits[key] = value
-		}
-	}
-	for key, value := range usage.BillingDiagnostics {
-		cloned.BillingDiagnostics[key] = value
-	}
-	if len(cloned.BillingDiagnostics) == 0 {
-		cloned.BillingDiagnostics = nil
-	}
-	if len(usage.ExtraTokens) > 0 {
-		cloned.ExtraTokens = make(map[string]int, len(usage.ExtraTokens))
-		for key, value := range usage.ExtraTokens {
-			cloned.ExtraTokens[key] = value
-		}
-	}
-	if len(usage.ExtraUsageUnits) > 0 {
-		cloned.ExtraUsageUnits = make(map[string]float64, len(usage.ExtraUsageUnits))
-		for key, value := range usage.ExtraUsageUnits {
-			cloned.ExtraUsageUnits[key] = value
-		}
-	}
-	if len(usage.ExtraBilling) > 0 {
-		cloned.ExtraBilling = make(map[string]types.ExtraBilling, len(usage.ExtraBilling))
-		for key, value := range usage.ExtraBilling {
-			cloned.ExtraBilling[key] = value
-		}
-	}
-	return cloned
+	return terminal
 }
 
 func mergeResponsesWSAttachedFrameUsage(usage *types.Usage, classified responsesws.ResponsesTerminalResult, eventUsage *types.UsageEvent) {
@@ -431,31 +301,11 @@ func mergeResponsesWSAttachedFrameUsage(usage *types.Usage, classified responses
 		return
 	}
 	eventUsage = relay_util.ProviderUsageEventForBilling(eventUsage)
-	// response.usage is an absolute token snapshot. Attached provider usage may
-	// carry the same token values, so only merge token deltas when the frame has
-	// no authoritative response usage. Provider adapters expose ExtraBilling as
-	// increments, so distinct tool calls must be added rather than max-merged.
-	if classified.Response == nil || classified.Response.Usage == nil {
-		tokens := *eventUsage
-		tokens.ExtraBilling = nil
-		tokens.BillingDiagnostics = nil
-		mergeProjectedResponsesWSUsageEvent(usage, &tokens)
-	} else {
-		mergeResponsesWSIndependentUsageUnits(usage, eventUsage.ExtraUsageUnits, eventUsage.ProviderIndependentUsageUnits)
+	// 同帧的 response.usage 已提供绝对 token 快照，附带事件只补独立的增量证据。
+	if classified.Response != nil && classified.Response.Usage != nil {
+		eventUsage.ProviderTokenEvidence = false
 	}
-	usage.MergeExtraBilling(eventUsage.ExtraBilling)
-	if usage.ProviderExtraBilling == nil && len(eventUsage.ProviderExtraBilling) > 0 {
-		usage.ProviderExtraBilling = make(map[string]bool)
-	}
-	for key, present := range eventUsage.ProviderExtraBilling {
-		if present {
-			usage.ProviderExtraBilling[key] = true
-		}
-	}
-	usage.MergeBillingDiagnostics(eventUsage.BillingDiagnostics)
-	usage.AttributionConflict = usage.AttributionConflict || eventUsage.AttributionConflict
-	usage.MergeProviderAttribution(eventUsage.ResponseModel, eventUsage.ServiceTier)
-	usage.MergeProviderSpeed(eventUsage.Speed, eventUsage.SpeedConflict)
+	mergeProjectedResponsesWSUsageEvent(usage, eventUsage)
 }
 
 func mergeIntMaps(dst map[string]int, src map[string]int) map[string]int {
@@ -467,30 +317,6 @@ func mergeIntMaps(dst map[string]int, src map[string]int) map[string]int {
 	}
 	for key, value := range src {
 		dst[key] += value
-	}
-	return dst
-}
-
-func mergeExtraBillingMapsMax(dst map[string]types.ExtraBilling, src map[string]types.ExtraBilling) map[string]types.ExtraBilling {
-	if len(src) == 0 {
-		return dst
-	}
-	if dst == nil {
-		dst = make(map[string]types.ExtraBilling, len(src))
-	}
-	for key, value := range src {
-		serviceType := types.ResolveExtraBillingServiceType(key, value)
-		bType := types.ResolveExtraBillingType(key, value)
-		normalizedKey := types.BuildExtraBillingKey(serviceType, bType)
-		if normalizedKey == "" {
-			continue
-		}
-		value.ServiceType = serviceType
-		value.Type = bType
-		if existing, ok := dst[normalizedKey]; ok && existing.CallCount >= value.CallCount {
-			continue
-		}
-		dst[normalizedKey] = value
 	}
 	return dst
 }

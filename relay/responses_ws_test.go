@@ -5792,7 +5792,7 @@ func TestResponsesWSTerminalResponseAddsToolBillingWithoutDoubleCounting(t *test
 	}
 
 	usage := &types.Usage{}
-	mergeResponsesWSTerminalResponse(usage, response)
+	mergeResponsesWSTerminalResponse(usage, response, nil)
 	entry, ok := usage.ExtraBilling[types.APIToolTypeWebSearchPreview]
 	if !ok || entry.CallCount != 1 || entry.Type != "high" {
 		t.Fatalf("expected terminal response tool billing to be applied, got %+v", usage.ExtraBilling)
@@ -5816,7 +5816,7 @@ func TestResponsesWSTerminalResponseAddsToolBillingWithoutDoubleCounting(t *test
 		},
 		ProviderExtraBilling: map[string]bool{types.APIToolTypeWebSearchPreview: true},
 	})
-	mergeResponsesWSTerminalResponse(usageWithProviderBilling, response)
+	mergeResponsesWSTerminalResponse(usageWithProviderBilling, response, nil)
 	if got := usageWithProviderBilling.ExtraBilling[types.APIToolTypeWebSearchPreview].CallCount; got != 1 {
 		t.Fatalf("expected provider and terminal tool billing to stay idempotent, got %d", got)
 	}
@@ -5832,19 +5832,18 @@ func TestResponsesWSImageBillingUsesObservedPartialsInTerminalEvidence(t *testin
 		[]byte(`{"type":"response.output_item.done","output_index":0,"item":{"id":"img_1","type":"image_generation_call","status":"completed","quality":"high","size":"1024x1024"}}`),
 	}
 	for _, payload := range payloads {
-		attempt.ObserveResponsesStreamPayload(payload)
+		attempt.ObserveResponsesStreamPayload(payload, responsesws.ClassifyResponsesWSEvent(payload))
 	}
 	if len(attempt.Usage.ExtraBilling) != 0 {
 		t.Fatalf("expected observed partials not to bill before the terminal, got %+v", attempt.Usage.ExtraBilling)
 	}
 
 	terminalPayload := []byte(`{"type":"response.completed","sequence_number":5,"response":{"id":"resp_img","status":"completed","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2},"tools":[{"type":"image_generation","model":"gpt-image-2","quality":"auto","size":"auto","partial_images":3}],"output":[{"id":"img_1","type":"image_generation_call","status":"completed","quality":"high","size":"1024x1024"}]}}`)
-	attempt.ObserveResponsesStreamPayload(terminalPayload)
 	classified := responsesws.ClassifyResponsesWSEvent(terminalPayload)
+	attempt.ObserveResponsesStreamPayload(terminalPayload, classified)
 	if classified.Kind != responsesws.ResponsesSuccessTerminal || classified.Response == nil {
 		t.Fatalf("expected successful terminal classification, got %+v", classified)
 	}
-	mergeResponsesWSTerminalResponse(attempt.Usage, classified.Response, &attempt.imageGenerationTracker)
 	attempt.MarkProviderTerminalEvidence(classified)
 
 	actualKey := types.BuildExtraBillingKey(types.APIToolTypeImageGeneration, "gpt-image-2|high|1024x1024|2")
@@ -5857,6 +5856,32 @@ func TestResponsesWSImageBillingUsesObservedPartialsInTerminalEvidence(t *testin
 	}
 	if attempt.TerminalUsage == nil || attempt.TerminalUsage.ExtraBilling[actualKey].CallCount != 1 {
 		t.Fatalf("expected exact terminal evidence to retain actual partial count, got %+v", attempt.TerminalUsage)
+	}
+}
+
+func TestResponsesWSTerminalWithoutUsageRetainsObservedTokensAndTools(t *testing.T) {
+	attempt := &ResponsesWSTurnAttempt{Usage: &types.Usage{}}
+	mergeResponsesWSUsageEvent(attempt.Usage, &types.UsageEvent{InputTokens: 4, OutputTokens: 2, ProviderTokenEvidence: true})
+	for _, raw := range []string{
+		`{"type":"response.created","response":{"id":"resp","tools":[{"type":"web_search"},{"type":"image_generation","model":"gpt-image-2"}]}}`,
+		`{"type":"response.output_item.done","output_index":0,"item":{"id":"img","type":"image_generation_call","status":"completed","quality":"high","size":"1024x1024"}}`,
+		`{"type":"response.completed","response":{"id":"resp","status":"completed","tool_usage":{"web_search":{"num_requests":1}}}}`,
+	} {
+		event := responsesws.ClassifyResponsesWSEvent([]byte(raw))
+		if err := attempt.ObserveResponsesStreamPayload([]byte(raw), event); err != nil {
+			t.Fatal(err)
+		}
+		if event.Kind == responsesws.ResponsesSuccessTerminal {
+			attempt.MarkProviderTerminalEvidence(event)
+		}
+	}
+	u := attempt.Usage
+	if !attempt.TerminalObserved || attempt.TerminalUsage != nil || !u.HasProviderBaseUsage() || u.PromptTokens != 4 || u.CompletionTokens != 2 {
+		t.Fatalf("缺少终态 usage 时应保留已观察用量 %+v", u)
+	}
+	image := types.BuildExtraBillingKey(types.APIToolTypeImageGeneration, "gpt-image-2|high|1024x1024|0")
+	if !u.HasProviderExtraBilling(image) || u.ExtraBilling[image].CallCount != 1 || !u.ResponsesSearch.GA || u.ResponsesSearch.NumRequests == nil || *u.ResponsesSearch.NumRequests != 1 {
+		t.Fatalf("终态丢失已完成的图像或搜索证据 %+v", u)
 	}
 }
 
@@ -5918,14 +5943,14 @@ func TestResponsesWSUsageDetailsMapAudioAndCacheFields(t *testing.T) {
 		t.Fatalf("expected ResponsesUsage.ToOpenAIUsage to preserve public audio/cache details, got %+v", usageFromResponses.PromptTokensDetails)
 	}
 
-	mergeResponsesWSResponsesUsage(usage, &types.ResponsesUsage{
+	mergeResponsesWSTerminalResponse(usage, &types.OpenAIResponsesResponses{Usage: &types.ResponsesUsage{
 		InputTokens: 5,
 		InputTokensDetails: &types.ResponsesUsageInputTokensDetails{
 			AudioTokens:      47,
 			CachedTokens:     53,
 			CacheWriteTokens: 61,
 		},
-	})
+	}}, nil)
 	if usage.PromptTokens != 5 ||
 		usage.PromptTokensDetails.AudioTokens != 47 ||
 		usage.PromptTokensDetails.CachedTokens != 53 ||
@@ -6009,12 +6034,19 @@ func TestResponsesWSUsageMergeDoesNotAuthorizeEarlierUntrustedComponents(t *test
 	}
 }
 
-func TestResponsesWSUsageClonePreservesNonIntegralBillingUnits(t *testing.T) {
-	usage := &types.Usage{ExtraUsageUnits: map[string]float64{config.UsageExtraInputAudioTranscription: 2.5}}
-	cloned := cloneResponsesWSUsage(usage)
-	cloned.ExtraUsageUnits[config.UsageExtraInputAudioTranscription] = 7
-	if usage.ExtraUsageUnits[config.UsageExtraInputAudioTranscription] != 2.5 {
-		t.Fatalf("usage clone shares non-integral units with source: %+v", usage.ExtraUsageUnits)
+func TestResponsesWSTerminalUsageIsolatesIndependentUnits(t *testing.T) {
+	key := config.UsageExtraInputAudioTranscription
+	usage := &types.Usage{
+		ExtraUsageUnits:               map[string]float64{key: 2.5},
+		ProviderIndependentUsageUnits: map[string]bool{key: true},
+	}
+	terminal := mergeResponsesWSTerminalResponse(usage, &types.OpenAIResponsesResponses{Usage: &types.ResponsesUsage{}}, nil)
+	if terminal.ExtraUsageUnits[key] != 2.5 || !terminal.ProviderIndependentUsageUnits[key] {
+		t.Fatalf("终态丢失独立计费单位 %+v", terminal)
+	}
+	terminal.ExtraUsageUnits[key] = 7
+	if usage.ExtraUsageUnits[key] != 2.5 {
+		t.Fatalf("终态覆盖了累计用量 %+v", usage.ExtraUsageUnits)
 	}
 }
 
@@ -6128,7 +6160,6 @@ func TestResponsesWSApplySettlementDecisionUsesCurrentPolicyAtApply(t *testing.T
 			Status: types.ResponseStatusCompleted,
 			Usage:  &types.ResponsesUsage{InputTokens: 10, TotalTokens: 10},
 		}
-		mergeResponsesWSTerminalResponse(attempt.Usage, response)
 		attempt.MarkProviderTerminalEvidence(responsesws.ClassifyResponsesWSTerminal("response.completed", response, false))
 
 		actor := NewResponsesWSSessionActor(ctx)
@@ -6159,7 +6190,6 @@ func TestResponsesWSApplySettlementDecisionUsesCurrentPolicyAtApply(t *testing.T
 			Status: types.ResponseStatusCompleted,
 			Usage:  &types.ResponsesUsage{},
 		}
-		mergeResponsesWSTerminalResponse(attempt.Usage, response)
 		attempt.MarkProviderTerminalEvidence(responsesws.ClassifyResponsesWSTerminal("response.completed", response, false))
 
 		actor := NewResponsesWSSessionActor(ctx)
@@ -6190,7 +6220,6 @@ func TestResponsesWSApplySettlementDecisionUsesCurrentPolicyAtApply(t *testing.T
 			Status: types.ResponseStatusCompleted,
 			Usage:  &types.ResponsesUsage{},
 		}
-		mergeResponsesWSTerminalResponse(attempt.Usage, response)
 		attempt.MarkProviderTerminalEvidence(responsesws.ClassifyResponsesWSTerminal("response.completed", response, false))
 
 		actor := NewResponsesWSSessionActor(ctx)
@@ -6218,7 +6247,6 @@ func TestResponsesWSApplySettlementDecisionUsesCurrentPolicyAtApply(t *testing.T
 			Status: types.ResponseStatusCompleted,
 			Usage:  &types.ResponsesUsage{InputTokens: 10, TotalTokens: 10},
 		}
-		mergeResponsesWSTerminalResponse(attempt.Usage, response)
 		attempt.MarkProviderTerminalEvidence(responsesws.ClassifyResponsesWSTerminal("response.completed", response, false))
 
 		actor := NewResponsesWSSessionActor(ctx)
@@ -6256,7 +6284,6 @@ func TestResponsesWSApplySettlementDecisionUsesCurrentPolicyAtApply(t *testing.T
 			Status: types.ResponseStatusCompleted,
 			Usage:  &types.ResponsesUsage{InputTokens: 10, TotalTokens: 10},
 		}
-		mergeResponsesWSTerminalResponse(attempt.Usage, response)
 		attempt.MarkProviderTerminalEvidence(responsesws.ClassifyResponsesWSTerminal("response.completed", response, false))
 
 		actor := NewResponsesWSSessionActor(ctx)
@@ -6286,7 +6313,6 @@ func TestResponsesWSApplySettlementDecisionUsesCurrentPolicyAtApply(t *testing.T
 			Status: types.ResponseStatusCompleted,
 			Usage:  &types.ResponsesUsage{InputTokens: 10, TotalTokens: 10},
 		}
-		mergeResponsesWSTerminalResponse(attempt.Usage, response)
 		attempt.MarkProviderTerminalEvidence(responsesws.ClassifyResponsesWSTerminal("response.completed", response, false))
 
 		head, err := model.ReadPublicationVersion(context.Background(), model.DB, model.PublicationOwnerPrice)
@@ -6401,7 +6427,6 @@ func TestResponsesWSApplySettlementDecisionUsesCurrentPolicyAtApply(t *testing.T
 			Status: types.ResponseStatusCompleted,
 			Usage:  &types.ResponsesUsage{InputTokens: 10, TotalTokens: 10},
 		}
-		mergeResponsesWSTerminalResponse(attempt.Usage, response)
 		attempt.MarkProviderTerminalEvidence(responsesws.ClassifyResponsesWSTerminal("response.completed", response, false))
 
 		actor := NewResponsesWSSessionActor(ctx)
@@ -6426,7 +6451,6 @@ func TestResponsesWSApplySettlementDecisionUsesCurrentPolicyAtApply(t *testing.T
 			ID: "resp_conflicting_model", Model: "gpt-5", Status: types.ResponseStatusCompleted,
 			Usage: &types.ResponsesUsage{InputTokens: 10, TotalTokens: 10},
 		}
-		mergeResponsesWSTerminalResponse(attempt.Usage, response)
 		attempt.MarkProviderTerminalEvidence(responsesws.ClassifyResponsesWSTerminal("response.completed", response, false))
 
 		actor := NewResponsesWSSessionActor(ctx)
@@ -6712,40 +6736,26 @@ func TestResponsesWSPreconsumeDeadlineStopsBlockingDBBeforeProviderSend(t *testi
 	}
 }
 
-func TestMergeResponsesWSResponsesUsagePreservesAccumulatedDetailsWhenTerminalOmitsFields(t *testing.T) {
-	usage := &types.Usage{
-		PromptTokens:     11,
-		CompletionTokens: 7,
-		TotalTokens:      18,
-		PromptTokensDetails: types.PromptTokensDetails{
-			AudioTokens:  9,
-			CachedTokens: 4,
-			TextTokens:   2,
-		},
-		CompletionTokensDetails: types.CompletionTokensDetails{
-			ReasoningTokens: 3,
-		},
-	}
-
-	mergeResponsesWSResponsesUsage(usage, &types.ResponsesUsage{
-		InputTokens:  0,
-		OutputTokens: 0,
-		TotalTokens:  0,
-		InputTokensDetails: &types.ResponsesUsageInputTokensDetails{
-			AudioTokens: 0,
-			TextTokens:  5,
-		},
-		OutputTokensDetails: &types.ResponsesUsageOutputTokensDetails{},
+func TestResponsesWSIncompleteTerminalUsageCannotBorrowObservedOutputTokens(t *testing.T) {
+	ctx, attempt := setupPreconsumedResponsesWSActorAttempt(t, 1000, "attempt-partial-usage")
+	mergeResponsesWSUsageEvent(attempt.Usage, &types.UsageEvent{
+		InputTokens: 11, OutputTokens: 7, TotalTokens: 18, ProviderTokenEvidence: true,
 	})
+	payload := []byte(`{"type":"response.completed","response":{"id":"resp_partial","status":"completed","usage":{"input_tokens":5}}}`)
+	attempt.MarkProviderTerminalEvidence(responsesws.ClassifyResponsesWSEvent(payload))
+	if attempt.TerminalUsage == nil || attempt.Usage.HasProviderBaseUsage() {
+		t.Fatalf("终态缺少输出 token，不能继承旧的完整用量 %+v", attempt.Usage)
+	}
 
-	if usage.PromptTokens != 11 || usage.CompletionTokens != 7 || usage.TotalTokens != 18 {
-		t.Fatalf("expected zero terminal totals to preserve accumulated totals, got %+v", usage)
+	// 观测状态的后续变动不能补齐结算快照中缺失的字段。
+	attempt.Usage.ProviderTokenFields["completion_tokens"] = true
+	_, applied, err := applyResponsesWSTestSettlement(ctx, attempt)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if usage.PromptTokensDetails.AudioTokens != 9 || usage.PromptTokensDetails.CachedTokens != 4 || usage.PromptTokensDetails.TextTokens != 5 {
-		t.Fatalf("expected positive detail fields to override without clearing omitted fields, got %+v", usage.PromptTokensDetails)
-	}
-	if usage.CompletionTokensDetails.ReasoningTokens != 3 {
-		t.Fatalf("expected zero reasoning detail to preserve accumulated value, got %+v", usage.CompletionTokensDetails)
+	user, token := readResponsesWSQuotaFixture(t)
+	if !attempt.RolledBack || applied.AppliedFinalQuota != 0 || user.Quota != 1000 || token.RemainQuota != 1000 {
+		t.Fatalf("不完整的终态应退回预扣额度，结算 %+v，用户余额 %d，令牌余额 %d", applied, user.Quota, token.RemainQuota)
 	}
 }
 

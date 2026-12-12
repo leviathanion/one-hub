@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"one-api/common/logger"
+	commonresponses "one-api/common/responses"
 	"one-api/types"
 )
 
@@ -29,80 +30,110 @@ func isCodexSupplierTerminalEvent(event *types.OpenAIResponsesStreamResponses) b
 	return classifyCodexSupplierTerminal(event.Type, event.Response, event.Type == types.EventTypeError).isTerminal()
 }
 
-func codexSupplierUsageEvent(response *types.OpenAIResponsesResponses, accumulator *codexTurnUsageAccumulator) *types.UsageEvent {
-	if response == nil && accumulator == nil {
-		return nil
+// 同一帧的归属、终态和用量使用同一份解析结果，交付仍使用原始载荷。
+type codexSupplierEvent struct {
+	types.OpenAIResponsesStreamResponses
+	ResponseID     string
+	lifecycle      bool
+	terminalReason string
+}
+
+func parseCodexSupplierPayload(payload []byte) *codexSupplierEvent {
+	var wire commonresponses.StreamEventFields
+	if err := json.Unmarshal(payload, &wire); err != nil {
+		logger.LogError(context.Background(), "codex supplier message unmarshal failed: "+err.Error())
+		return &codexSupplierEvent{}
 	}
-	if response != nil && response.Usage == nil && strings.TrimSpace(response.Status) == types.ResponseStatusCancelled {
-		return nil
+	event := &codexSupplierEvent{}
+	event.Type = wire.EventType()
+	switch event.Type {
+	case types.EventTypeSessionCreated:
+		return event
+	case types.EventTypeError:
+		// 错误帧不参与计费。无可用 ID 时按连接错误收尾，两个 ID 冲突时只交付。
+		var nested struct {
+			ID string `json:"id,case:strict"`
+		}
+		_ = types.DecodeOptionalRawValue(wire.Response, &nested)
+		_ = types.DecodeOptionalRawValue(wire.ResponseID, &event.ResponseID)
+		if event.ResponseID == "" {
+			event.ResponseID = nested.ID
+		} else if nested.ID != "" && nested.ID != event.ResponseID {
+			return &codexSupplierEvent{}
+		}
+		if event.ResponseID != "" {
+			event.terminalReason = types.EventTypeError
+		}
+		return event
+	case "response.output_item.added", "response.output_item.done", "response.image_generation_call.partial_image":
+		var nested struct {
+			ID json.RawMessage `json:"id,case:strict"`
+		}
+		if !types.DecodeOptionalRawValue(wire.Response, &nested) {
+			return &codexSupplierEvent{}
+		}
+		id, ok := types.ResponsesEventID(wire.ResponseID, nested.ID)
+		if !ok {
+			return &codexSupplierEvent{}
+		}
+		event.ResponseID = id
+		if !types.DecodeOptionalRawValue(wire.Item, &event.Item) ||
+			!types.DecodeOptionalRawValue(wire.ItemID, &event.ItemID) ||
+			!types.DecodeOptionalRawValue(wire.OutputIndex, &event.OutputIndex) ||
+			!types.DecodeOptionalRawValue(wire.PartialImageIndex, &event.PartialImageIndex) {
+			return &codexSupplierEvent{}
+		}
+		return event
+	case types.EventTypeResponseDone, "response.updated", "response.cancelled", "response.canceled":
+		// Codex 私有生命周期事件。
+	default:
+		if !commonresponses.IsResponseLifecycleEvent(event.Type) {
+			return &codexSupplierEvent{}
+		}
+	}
+	if len(wire.Response) > 0 && string(wire.Response) != "null" {
+		event.Response = &types.OpenAIResponsesResponses{}
+		if err := event.Response.DecodeCapturedProviderJSON(wire.Response); err != nil {
+			return &codexSupplierEvent{}
+		}
+	}
+	id, ok := event.Response.EventResponseID(wire.ResponseID)
+	if !ok {
+		return &codexSupplierEvent{}
+	}
+	event.ResponseID = id
+	event.lifecycle = true
+	if isCodexSupplierTerminalEvent(&event.OpenAIResponsesStreamResponses) {
+		event.terminalReason = codexSupplierTerminationReason(event.Type, event.Response)
+	}
+	return event
+}
+
+func (event *codexSupplierEvent) observeUsage(accumulator *codexTurnUsageAccumulator) (*types.UsageEvent, error) {
+	if event.Type == types.EventTypeError || event.Type == "" || event.Type == types.EventTypeSessionCreated {
+		return nil, nil
 	}
 	if accumulator == nil {
 		accumulator = newCodexTurnUsageAccumulator()
 	}
-	return accumulator.ResolveUsageEvent(response)
-}
-
-func (p *CodexProvider) handleCodexSupplierPayload(message []byte, accumulator *codexTurnUsageAccumulator) (bool, *types.UsageEvent, []byte, error) {
-	var event types.OpenAIResponsesStreamResponses
-	if err := json.Unmarshal(message, &event); err != nil {
-		logger.LogError(context.Background(), "codex supplier message unmarshal failed: "+err.Error()+" payload="+codexSupplierPayloadSnippet(message))
-		return true, nil, nil, nil
+	before := accumulator.toolUsage.ResponsesSearch
+	if err := accumulator.ObserveEvent(&event.OpenAIResponsesStreamResponses); err != nil {
+		return accumulator.BillingUsageEvent(), err
 	}
-
-	if event.Type == types.EventTypeError {
-		detail := codexSupplierErrorDetailFromPayload(&event, message)
-		logger.SysDebug(codexSupplierErrorLogMessage(detail, message))
-		return true, nil, nil, nil
-	}
-
-	if accumulator != nil {
-		if err := accumulator.ObserveEvent(&event); err != nil {
-			return false, accumulator.BillingUsageEvent(), nil, err
+	if event.terminalReason != "" && event.Response != nil {
+		cancelledWithoutUsage := event.Response.Usage == nil && strings.TrimSpace(event.Response.Status) == types.ResponseStatusCancelled
+		usage := accumulator.ResolveUsageEvent(event.Response)
+		if !cancelledWithoutUsage || usage.ResponsesSearch.NumRequests != nil || usage.ResponsesSearch.Conflict {
+			return usage, nil
 		}
-		// A completed search is billable as soon as its output item is accepted;
-		// do not wait for the response token terminal, which may be absent when
-		// the supplier closes, reports an error, or is cancelled. The accumulator
-		// returns only the newly observed component delta, so a later terminal
-		// snapshot cannot charge the same search again.
-		if !isCodexSupplierTerminalEvent(&event) {
-			return true, accumulator.BillingUsageEvent(), nil, nil
-		}
+	} else if usage := accumulator.BillingUsageEvent(); usage != nil {
+		return usage, nil
 	}
-
-	if isCodexSupplierTerminalEvent(&event) {
-		return true, codexSupplierUsageEvent(event.Response, accumulator), nil, nil
+	// 工具声明可能晚于已交付的完成项。只补归类，不重发次数或估算 token。
+	if search := accumulator.toolUsage.ResponsesSearch; search != before && len(accumulator.emittedExtraBilling) > 0 {
+		return &types.UsageEvent{ResponsesSearch: search}, nil
 	}
-
-	return true, nil, nil, nil
-}
-
-func inspectCodexSupplierPayload(payload []byte) (bool, string, string) {
-	var event types.OpenAIResponsesStreamResponses
-	if err := json.Unmarshal(payload, &event); err != nil {
-		return false, "", ""
-	}
-	return inspectCodexSupplierEvent(&event)
-}
-
-func inspectCodexSupplierEvent(event *types.OpenAIResponsesStreamResponses) (bool, string, string) {
-	responseID := ""
-	if event != nil && event.Response != nil {
-		responseID = strings.TrimSpace(event.Response.ID)
-	}
-	if event == nil {
-		return false, responseID, ""
-	}
-	if strings.TrimSpace(event.Type) == types.EventTypeError {
-		if responseID == "" {
-			return false, "", ""
-		}
-		return true, responseID, types.EventTypeError
-	}
-	classified := classifyCodexSupplierTerminal(event.Type, event.Response, event.Type == types.EventTypeError)
-	if !classified.isTerminal() {
-		return false, responseID, ""
-	}
-	return true, responseID, codexSupplierTerminationReason(event.Type, event.Response)
+	return nil, nil
 }
 
 func codexSupplierTerminationReason(eventType string, response *types.OpenAIResponsesResponses) string {

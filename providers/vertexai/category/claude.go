@@ -68,14 +68,14 @@ func ConvertClaudeToChatOpenai(provider base.ProviderInterface, response *http.R
 	return claude.ConvertToChatOpenai(provider, claudeResponse, request)
 }
 
-func ClaudeChatCompleteStrem(provider base.ProviderInterface, request *types.ChatCompletionRequest) requester.HandlerPrefix[string] {
+func ClaudeChatCompleteStrem(provider base.ProviderInterface, request *types.ChatCompletionRequest) (requester.HandlerPrefix[string], requester.StreamReadOptions) {
 	chatHandler := &claude.ClaudeStreamHandler{
 		Usage:   provider.GetUsage(),
 		Request: request,
 		Prefix:  `data: {"type"`,
 	}
 
-	return chatHandler.HandlerStream
+	return chatHandler.HandlerStream, requester.StreamReadOptions{}
 }
 
 func GetClaudeModelName(modelName string) string {

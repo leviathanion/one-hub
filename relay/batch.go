@@ -545,13 +545,14 @@ func scanBatchInput(ctx context.Context, c *gin.Context, p providersBase.Provide
 			return errors.New("batch model mapping would require rewriting the input file")
 		}
 		operation := ""
-		if line.URL == "/v1/responses" {
+		switch line.URL {
+		case "/v1/responses":
 			operation = "responses"
-		}
-		if line.URL == "/v1/chat/completions" {
+		case "/v1/chat/completions":
 			operation = "chat"
-		}
-		if strings.HasPrefix(line.URL, "/v1/images/") {
+		case "/v1/images/edits":
+			operation = "images_edits"
+		case "/v1/images/generations":
 			operation = "images"
 		}
 		if operation != "" {
@@ -658,19 +659,14 @@ func readBatchLines(reader io.Reader, visit func([]byte) error) error {
 }
 
 func prepareBatchReferences(c *gin.Context, body map[string]any, operation string) error {
-	var refs []commonresponses.ResourceReference
-	switch operation {
-	case "responses":
+	if operation == "responses" {
 		if err := validateResponsesPromptSurface(body["prompt"]); err != nil {
 			return err
 		}
-		refs = commonresponses.ExtractAccountScopedResourceReferences(map[string]any{"input": body["input"], "tools": body["tools"], "conversation": body["conversation"]})
-	case "chat":
-		refs = commonresponses.InputResourceReferences(body["messages"])
+	}
+	refs := commonresponses.ProtocolResourceReferences(body, operation)
+	if operation == "chat" {
 		refs = append(refs, commonresponses.ToolResourceReferences(body["tools"])...)
-		refs = append(refs, commonresponses.MediaResourceReferences(body, "chat")...)
-	case "images":
-		refs = commonresponses.MediaResourceReferences(body, "images")
 	}
 	policy := relay_util.ResourceReferencePolicy{Context: c}
 	for _, ref := range refs {

@@ -697,6 +697,39 @@ func TestStoredResponsesStreamDoesNotRejectProviderSequenceDetails(t *testing.T)
 	}
 }
 
+func TestStoredResponsesStreamFlushesOnlyLeadingHeartbeatsBeforeOwner(t *testing.T) {
+	setupRelayTestDB(t, &model.ResponseOwner{})
+	ctx, recorder := responsesOwnerTestContext(101, 102)
+	const heartbeat = ": ping\r\n: keepalive\r\n\r\n"
+	const prefix = ": comment\ndata: {\"type\":\"future.event\"}\n\n: waiting\n\n"
+	const created = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_owned\"}}\n\n"
+	stream := &fakeRelayStream{dataChan: make(chan string, 1)}
+	stream.dataChan <- heartbeat + prefix + created
+	close(stream.dataChan)
+	stream.observeAccepted = func(event string) error {
+		if event == created && (!recorder.Flushed || recorder.Body.String() != heartbeat) {
+			t.Fatalf("登记归属前只应交付开头的心跳，收到 %q", recorder.Body.String())
+		}
+		return nil
+	}
+	_, apiErr := responseStoredResponsesStreamClient(ctx, stream, commonresponses.NewStreamObserver(), 103)
+	if apiErr != nil || recorder.Body.String() != heartbeat+prefix+created {
+		t.Fatalf("流式交付出错，err=%v body=%q", apiErr, recorder.Body.String())
+	}
+}
+
+func TestStoredResponsesStreamBoundsPrefixWithoutOwner(t *testing.T) {
+	ctx, recorder := responsesOwnerTestContext(101, 102)
+	stream := &fakeRelayStream{dataChan: make(chan string, 1)}
+	stream.dataChan <- `data: {"type":"future.event","payload":"` + strings.Repeat("x", storedResponsesStreamBarrierMaxBytes) + "\"}\n\n"
+	close(stream.dataChan)
+
+	_, apiErr := responseStoredResponsesStreamClient(ctx, stream, commonresponses.NewStreamObserver(), 103)
+	if apiErr == nil || apiErr.Code != "invalid_provider_response" || !apiErr.UpstreamAccepted || recorder.Body.Len() != 0 {
+		t.Fatalf("归属未确认时应限制缓冲且不交付，err=%v bytes=%d", apiErr, recorder.Body.Len())
+	}
+}
+
 func TestStoredResponsesStreamForwardsTopLevelErrorBeforeResponseID(t *testing.T) {
 	setupRelayTestDB(t, &model.ResponseOwner{})
 	ctx, recorder := responsesOwnerTestContext(101, 102)

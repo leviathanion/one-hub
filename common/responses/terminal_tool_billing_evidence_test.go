@@ -1,7 +1,6 @@
 package responses
 
 import (
-	"errors"
 	"testing"
 
 	"one-api/types"
@@ -9,16 +8,16 @@ import (
 
 func TestCompletedSearchTrackerSurvivesTerminalUsageReplacement(t *testing.T) {
 	usage := &types.Usage{}
-	tracker := &ToolBillingStreamTracker{}
+	tracker := &SearchUsageTracker{}
 	item := &types.ResponsesOutput{
 		ID: "ws_i048", Type: types.InputTypeWebSearchCall, Status: "completed",
 		Action: map[string]any{"type": "search"},
 	}
 
-	if err := ApplyResponsesStreamOutputItemBillingWithToolTracker(usage, "response.output_item.done", item, item.ID, nil, "", "medium", tracker); err != nil {
+	if err := tracker.ObserveDone(usage, item, item.ID, nil); err != nil {
 		t.Fatalf("record completed search: %v", err)
 	}
-	if err := ApplyResponsesStreamOutputItemBillingWithToolTracker(usage, "response.output_item.done", item, item.ID, nil, "", "medium", tracker); err != nil {
+	if err := tracker.ObserveDone(usage, item, item.ID, nil); err != nil {
 		t.Fatalf("deduplicate completed search: %v", err)
 	}
 
@@ -74,21 +73,5 @@ func TestImageTrackerWaitsForSuccessfulTerminal(t *testing.T) {
 	key := types.BuildExtraBillingKey(types.APIToolTypeImageGeneration, "gpt-image-1-mini|medium|1024x1024|0")
 	if successUsage.ExtraBilling[key].CallCount != 1 || !successUsage.HasProviderExtraBilling(key) {
 		t.Fatalf("successful image terminal did not produce trusted billing: %+v", successUsage)
-	}
-}
-
-func TestTerminalToolEvidenceIsAtomic(t *testing.T) {
-	usage := &types.Usage{}
-	tracker := &ToolBillingStreamTracker{maxEntries: 1}
-	response := &types.OpenAIResponsesResponses{Output: []types.ResponsesOutput{
-		{ID: "ws_atomic_1", Type: types.InputTypeWebSearchCall, Status: "completed", Action: map[string]any{"type": "search"}},
-		{ID: "ws_atomic_2", Type: types.InputTypeWebSearchCall, Status: "completed", Action: map[string]any{"type": "search"}},
-	}}
-
-	if err := ApplyResponsesTerminalOutputItemBillingWithToolTracker(usage, response, "", "high", tracker); !errors.Is(err, errToolBillingStreamLimit) {
-		t.Fatalf("terminal overflow error=%v, want %v", err, errToolBillingStreamLimit)
-	}
-	if tracker.entryCount() != 0 || len(usage.ExtraBilling) != 0 || len(usage.ProviderExtraBilling) != 0 {
-		t.Fatalf("failed terminal partially committed trusted evidence: entries=%d usage=%+v", tracker.entryCount(), usage)
 	}
 }

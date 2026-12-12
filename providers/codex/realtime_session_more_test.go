@@ -782,19 +782,6 @@ func TestCodexRealtimeAttachmentTurnAndErrorHelpers(t *testing.T) {
 		t.Fatal("expected nil attachment enqueue to fail")
 	}
 
-	if !isCodexRealtimeBootstrapMessage(wsconn.TextMessage, []byte(`{"type":"session.created"}`)) {
-		t.Fatal("expected session.created to be treated as bootstrap message")
-	}
-	if !isCodexRealtimeBootstrapMessage(wsconn.TextMessage, []byte(`{"type":"session.created","session":"opaque"}`)) {
-		t.Fatal("expected opaque session.created to be treated as bootstrap message")
-	}
-	if isCodexRealtimeBootstrapMessage(wsconn.BinaryMessage, []byte(`{"type":"session.created"}`)) {
-		t.Fatal("expected non-text realtime bootstrap message to be ignored")
-	}
-	if isCodexRealtimeBootstrapMessage(wsconn.TextMessage, []byte("not-json")) {
-		t.Fatal("expected invalid bootstrap json to be ignored")
-	}
-
 	state = &codexManagedRuntimeState{}
 	beginCodexTurnLocked(state, time.Time{})
 	if state.turnSeq != 1 || state.turnUsage == nil || state.turnAccumulator == nil {
@@ -866,22 +853,6 @@ func TestCodexRealtimeAttachmentTurnAndErrorHelpers(t *testing.T) {
 	}
 	if got := codexSupplierTerminationReason("response.failed", nil); got != "response.failed" {
 		t.Fatalf("expected event type fallback termination reason, got %q", got)
-	}
-
-	if terminal, responseID, reason := inspectCodexSupplierMessage(wsconn.TextMessage, []byte(`{"type":"response.completed","response":{"id":"resp_supplier","status":"completed"}}`)); !terminal || responseID != "resp_supplier" || reason != "response.completed" {
-		t.Fatalf("expected supplier terminal event inspection, terminal=%v response_id=%q reason=%q", terminal, responseID, reason)
-	}
-	if terminal, responseID, reason := inspectCodexSupplierMessage(wsconn.TextMessage, []byte("bad-json")); terminal || responseID != "" || reason != "" {
-		t.Fatalf("expected invalid supplier payload inspection fallback, terminal=%v response_id=%q reason=%q", terminal, responseID, reason)
-	}
-	if terminal, responseID, reason := inspectCodexSupplierEvent(nil); terminal || responseID != "" || reason != "" {
-		t.Fatalf("expected nil realtime event inspection fallback, terminal=%v response_id=%q reason=%q", terminal, responseID, reason)
-	}
-	if terminal, responseID, reason := inspectCodexSupplierEvent(&types.OpenAIResponsesStreamResponses{Type: "error", Response: &types.OpenAIResponsesResponses{ID: "resp_error"}}); !terminal || responseID != "resp_error" || reason != "error" {
-		t.Fatalf("expected error realtime event inspection, terminal=%v response_id=%q reason=%q", terminal, responseID, reason)
-	}
-	if terminal, responseID, reason := inspectCodexSupplierEvent(&types.OpenAIResponsesStreamResponses{Type: "error"}); terminal || responseID != "" || reason != "" {
-		t.Fatalf("uncorrelated top-level error became a turn terminal: terminal=%v response_id=%q reason=%q", terminal, responseID, reason)
 	}
 
 	if err := newCodexRealtimeClientError("evt_client", "bad_request", "boom"); err == nil {
@@ -1476,10 +1447,6 @@ func TestCodexRealtimeTransportAndDetachedSessionHelpers(t *testing.T) {
 	markCodexTurnFirstResponseLocked(state, time.Now().Add(time.Minute))
 	if state.turnFirstResponseAt.After(time.Now().Add(30 * time.Second)) {
 		t.Fatalf("expected finalized turn not to update first response timestamp, got %+v", state)
-	}
-
-	if terminal, responseID, reason := inspectCodexSupplierMessage(wsconn.BinaryMessage, []byte(`{"type":"response.completed"}`)); terminal || responseID != "" || reason != "" {
-		t.Fatalf("expected non-text supplier payload to be ignored, terminal=%v response_id=%q reason=%q", terminal, responseID, reason)
 	}
 
 	err := codexRealtimeErrorFromOpenAIError("evt_blank_message", &types.OpenAIErrorWithStatusCode{

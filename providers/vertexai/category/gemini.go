@@ -35,19 +35,21 @@ func ConvertGeminiToChatOpenai(provider base.ProviderInterface, response *http.R
 	geminiResponse := &gemini.GeminiChatResponse{}
 	err := json.NewDecoder(response.Body).Decode(geminiResponse)
 	if err != nil {
-		return nil, common.ErrorWrapper(err, "decode_response_failed", http.StatusInternalServerError)
+		apiErr := common.ErrorWrapper(err, "decode_response_failed", http.StatusInternalServerError)
+		apiErr.UpstreamAccepted = true
+		return nil, apiErr
 	}
 
 	return gemini.ConvertToChatOpenai(provider, geminiResponse, request)
 }
 
-func GeminiChatCompleteStrem(provider base.ProviderInterface, request *types.ChatCompletionRequest) requester.HandlerPrefix[string] {
+func GeminiChatCompleteStrem(provider base.ProviderInterface, request *types.ChatCompletionRequest) (requester.HandlerPrefix[string], requester.StreamReadOptions) {
 	chatHandler := &gemini.GeminiStreamHandler{
 		Usage:   provider.GetUsage(),
 		Request: request,
 	}
 
-	return chatHandler.HandlerStream
+	return chatHandler.HandlerStream, chatHandler.StreamOptions()
 }
 
 func GetGeminiModelName(modelName string) string {

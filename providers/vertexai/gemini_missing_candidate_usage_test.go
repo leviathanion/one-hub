@@ -192,3 +192,41 @@ func TestVertexNativeStreamHTTPInfersOmittedCandidatesAsZero(t *testing.T) {
 	}
 	assertGeminiUsageEvidenceVertexUsage(t, provider.GetUsage())
 }
+
+func TestVertexNativeStreamObservesUsageAndRequiresAllCandidates(t *testing.T) {
+	const first = requester.SSEUTF8BOM + "data: " + geminiUsageEvidenceVertexResponse + "\r\r"
+	const second = `data: {"candidates":[{"index":1,"finishReason":"STOP"}]}` + "\r\r"
+	for _, test := range []struct {
+		count string
+		wire  string
+		want  error
+	}{
+		{"2", first, requester.ErrStreamProtocolTerminalMissing},
+		{`"2"`, first + second, io.EOF},
+		{"2.0", first, requester.ErrStreamProtocolTerminalMissing},
+		{"2e0", first + second, io.EOF},
+	} {
+		t.Run(test.count, func(t *testing.T) {
+			raw := `{"contents":[],"generationConfig":{"candidateCount":` + test.count + `}}`
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if body, err := io.ReadAll(r.Body); err != nil || string(body) != raw {
+					t.Errorf("Vertex 原生请求被改变：body=%s err=%v", body, err)
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, test.wire)
+			}))
+			t.Cleanup(server.Close)
+			withGeminiUsageEvidenceVertexHTTPClient(t, server)
+			provider := newGeminiUsageEvidenceVertexProvider(t, server)
+			request := newGeminiUsageEvidenceVertexNativeRequest(t, provider, raw, true)
+			stream, apiErr := provider.CreateGeminiChatStream(request)
+			if apiErr != nil {
+				t.Fatalf("打开 Vertex 原生流失败：%+v", apiErr)
+			}
+			if err := collectGeminiUsageEvidenceVertexStream(t, stream); !errors.Is(err, test.want) {
+				t.Fatalf("Vertex 原生流结束错误为 %v，期望 %v", err, test.want)
+			}
+			assertGeminiUsageEvidenceVertexUsage(t, provider.GetUsage())
+		})
+	}
+}

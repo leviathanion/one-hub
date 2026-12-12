@@ -64,6 +64,8 @@ func ConvertRole(roleName string) string {
 
 func ConvertFinishReason(reason string) string {
 	switch reason {
+	case "", "FINISH_REASON_UNSPECIFIED":
+		return ""
 	case "STOP":
 		return types.FinishReasonStop
 	case "MAX_TOKENS":

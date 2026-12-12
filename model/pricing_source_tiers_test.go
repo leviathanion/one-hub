@@ -63,7 +63,7 @@ func TestSourcePriceUpdatesReplaceOrClearContextTiers(t *testing.T) {
 				got, _ := publisher.FindExactPrice("tiered")
 				tokens := 300000
 				result := got.EffectiveRateRules().Evaluate(PriceRuleFacts{InputTokens: &tokens, ServiceTier: "default"})
-				if got.Input != step.wantInput || result.Input != step.wantTier {
+				if got.Input != step.wantInput || result.Input.InexactFloat64() != step.wantTier {
 					t.Fatalf("price=%+v result=%+v", got, result)
 				}
 				if len(got.RateRules.Data().ServiceTier) != 1 {

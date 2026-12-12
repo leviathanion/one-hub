@@ -34,7 +34,7 @@ func (r *relaySpeech) setRequest() error {
 	if err != nil {
 		return err
 	}
-	if err := authorizeMediaRequest(r.c, raw, "speech"); err != nil {
+	if err := prepareResourceRequest(r.c, raw, "speech"); err != nil {
 		return err
 	}
 

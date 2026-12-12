@@ -240,24 +240,32 @@ func rawStringField(object map[string]json.RawMessage, key string) string {
 // ProviderResponseID 只提取原帧中的响应身份，不使用最近一次发送或 lane 猜测。
 // 两个身份位置冲突时保留交付，但不授权计费关联。
 func ProviderResponseID(payload []byte) string {
-	envelope, err := ParseProviderEventEnvelope(payload)
-	if err != nil {
-		return ""
+	id, _ := ProviderResponseIDs(payload)
+	return id
+}
+
+// ProviderResponseIDs 分别返回可关联到执行的 ID 和实际交付的 response.id。
+// 顶层 response_id 不能代替资源 ID，也不能在关联冲突时抹掉资源归属。
+func ProviderResponseIDs(payload []byte) (correlationID, resourceID string) {
+	object, err := decodeTopLevelObjectNoDuplicateKeys(payload)
+	if err != nil || rawStringField(object, "type") == "" {
+		return "", ""
 	}
-	direct := rawStringField(envelope.Object, "response_id")
-	var nested string
-	if raw := bytes.TrimSpace(envelope.Object["response"]); len(raw) > 0 && !bytes.Equal(raw, []byte("null")) {
+	var nested json.RawMessage
+	if raw := bytes.TrimSpace(object["response"]); len(raw) > 0 && !bytes.Equal(raw, []byte("null")) {
 		response, err := decodeTopLevelObjectNoDuplicateKeys(raw)
 		if err != nil {
-			return ""
+			return "", ""
 		}
-		nested = rawStringField(response, "id")
+		nested = response["id"]
 	}
-	if direct != "" && nested != "" && direct != nested {
-		return ""
+	id, valid := types.ResponsesEventID(object["response_id"], nested)
+	if len(nested) == 0 {
+		return id, ""
 	}
-	if direct != "" {
-		return direct
+	if valid {
+		return id, id
 	}
-	return nested
+	_ = json.Unmarshal(nested, &resourceID)
+	return "", resourceID
 }

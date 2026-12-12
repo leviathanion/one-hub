@@ -4,8 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"one-api/types"
 	"strings"
+
+	"one-api/types"
 )
 
 type StreamObserver struct {
@@ -41,74 +42,81 @@ func (observer *StreamObserver) ObserveRawEvent(rawEvent string) {
 	if observer == nil || observer.lifecycleError != nil {
 		return
 	}
-	payload, ok := SSEDataPayload(rawEvent)
-	if !ok {
-		return
+	if name, payload, ok := SSEEventFields(rawEvent); ok {
+		observer.observeSSEPayload(name, payload)
 	}
-	observer.observeSSEPayload(payload)
 }
 
-// ObserveEvent 只校验已准入执行的资源归属；计费和交付由各自所有者推进。
 func (observer *StreamObserver) ObserveEvent(rawEvent string) error {
 	observer.ObserveRawEvent(rawEvent)
 	return observer.LifecycleError()
 }
 
-func (observer *StreamObserver) observeSSEPayload(payload string) {
+// 生命周期只负责资源身份。未识别的事件仍交给用量观察者独立提取证据。
+func (observer *StreamObserver) ObserveEventWithUsage(rawEvent string, observe func(string) error) error {
+	if err := observer.ObserveEvent(rawEvent); err != nil || observe == nil {
+		return err
+	}
+	return observe(rawEvent)
+}
+
+func (observer *StreamObserver) observeSSEPayload(name, payload string) {
 	payload = strings.TrimSpace(payload)
 	if payload == "" || payload == "[DONE]" {
 		return
 	}
 
-	observed, err := ObserveEventLifecycle([]byte(payload))
-	if err != nil {
-		observer.nonErrorEventSeen = true
-		// Exact-wire delivery must not depend on the observer understanding every
-		// provider event. A later ordinary terminal can still establish the local
-		// lifecycle facts the relay owns.
+	raw := []byte(payload)
+	observed, err := ObserveEventLifecycle(raw)
+	// 只有生命周期事件可以登记资源。错误中的 response 可能只是 HTTP 诊断。
+	if isSSEError(name, observed.Type, raw) {
+		observer.markTerminal(StreamTerminalError)
+		var detail struct {
+			StreamErrorEvent
+			Error *StreamErrorEvent `json:"error,case:strict"`
+		}
+		if json.Unmarshal(raw, &detail) == nil {
+			observer.terminalError = &detail.StreamErrorEvent
+			if detail.Error != nil {
+				observer.terminalError = detail.Error
+			}
+		}
 		return
 	}
-	eventType := strings.TrimSpace(observed.Type)
-	wasResponseTerminal := observer.terminalSeen && observer.terminalKind == StreamTerminalResponse
-	if !IsResponseLifecycleEvent(eventType) && eventType != "error" {
-		// 未知事件不授予新的资源 owner；其原始字节仍由调用者交付。
-		observed.Response = nil
+	observer.nonErrorEventSeen = true
+	eventType := observed.Type
+	if err != nil || !IsResponseLifecycleEvent(eventType) {
+		return
 	}
-	if eventType != "error" {
-		observer.nonErrorEventSeen = true
-	}
+
 	responseID := ""
 	if observed.Response != nil {
 		responseID = observed.Response.ID
 	}
-	if IsTerminalEventType(eventType) && (!observed.ResponseObject || responseID == "" && observer.observedResponseID == "") {
-		// A terminal response ID is a relay-owned ownership and settlement
-		// boundary. Unlike provider sequence validation, this cannot be inferred
-		// or deferred after the stream ends.
-		observer.setLifecycleError(errors.New("responses stream terminal requires response.id"))
-		return
+	if IsTerminalEventType(eventType) && responseID == "" {
+		if !observed.ResponseObject || observer.observedResponseID == "" {
+			observer.setLifecycleError(errors.New("responses stream terminal requires response.id"))
+			return
+		}
+		// 仅在省略 ID 时沿用既有资源归属，不能替其他响应认领终态。
+		if id, ok := observed.Response.EventResponseID(observed.topResponseID); !ok || id != "" && id != observer.observedResponseID {
+			return
+		}
+		responseID = observer.observedResponseID
 	}
 	if responseID != "" && observer.observedResponseID != "" && responseID != observer.observedResponseID {
 		observer.setLifecycleError(fmt.Errorf("responses stream response.id changed from %s to %s", observer.observedResponseID, responseID))
 		return
 	}
 
-	switch eventType {
-	case "response.completed", "response.failed", "response.incomplete":
+	wasResponseTerminal := observer.terminalKind == StreamTerminalResponse
+	if IsTerminalEventType(eventType) {
 		observer.markTerminal(StreamTerminalResponse)
-	case "error":
-		var streamError StreamErrorEvent
-		if err := json.Unmarshal([]byte(payload), &streamError); err == nil {
-			observer.terminalError = &streamError
-		}
-		observer.markTerminal(StreamTerminalError)
 	}
 
 	if observed.Response != nil {
 		responseCopy := *observed.Response
-		if strings.TrimSpace(responseCopy.ID) == "" && IsTerminalEventType(eventType) {
-			responseCopy.ID = observer.observedResponseID
-		}
+		responseCopy.ID = responseID
 		if observer.finalResponse == nil || IsTerminalEventType(eventType) && !wasResponseTerminal {
 			observer.finalResponse = &responseCopy
 		}

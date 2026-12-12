@@ -93,12 +93,16 @@ func TestResponsesInputTokensPreservesItsLifecycleBoundary(t *testing.T) {
 }
 
 func TestResponsesCustomParametersRetainResourceReferenceCheck(t *testing.T) {
-	params := `{"tools":[{"type":"file_search","vector_store_ids":["vs_a"]}]}`
-	channel := &model.Channel{CustomParameter: &params}
-	var capabilityError *RequestCapabilityError
-	err := ValidateResponsesCustomParameterCompatibility(channel, responsesParameterFields(t, `{}`), "model", providerresponse.OperationResponsesCreate, true)
-	if !errors.As(err, &capabilityError) || capabilityError.Param != "vector_store_ids" {
-		t.Fatalf("unexpected injected resource reference result: %v", err)
+	for _, params := range []string{
+		`{"tools":[{"type":"file_search","vector_store_ids":["vs_a"]}]}`,
+		`{"input":[{"type":"additional_tools","tools":[{"type":"file_search","vector_store_ids":["vs_a"]}]}]}`,
+	} {
+		channel := &model.Channel{CustomParameter: &params}
+		var capabilityError *RequestCapabilityError
+		err := ValidateResponsesCustomParameterCompatibility(channel, responsesParameterFields(t, `{}`), "model", providerresponse.OperationResponsesCreate, true)
+		if !errors.As(err, &capabilityError) || capabilityError.Param != "vector_store_ids" {
+			t.Fatalf("unexpected injected resource reference result: %v", err)
+		}
 	}
 }
 

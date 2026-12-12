@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 
+	"one-api/common/providerresponse"
 	"one-api/common/requester"
 )
 
@@ -131,24 +132,27 @@ type EventStream interface {
 
 func IgnoreResponsesEvent(string) error { return nil }
 
+func isSSEError(name, eventType string, payload []byte) bool {
+	// 只在缺少 Responses 事件类型时识别通用错误体，未知事件的扩展字段不参与分类。
+	return name == "error" || eventType == "error" || eventType == "" && providerresponse.SSEPayloadContainsError(name, payload)
+}
+
 // IsTerminalSSEEvent 只识别交付边界，完整协议及用量仍由各自观察者处理。
 func IsTerminalSSEEvent(event []byte) bool {
-	payload, ok := SSEDataPayload(string(event))
+	name, payload, ok := SSEEventFields(string(event))
 	if !ok {
 		return false
 	}
 	if strings.TrimSpace(payload) == "[DONE]" {
 		return true
 	}
-	var fields map[string]json.RawMessage
-	if json.Unmarshal([]byte(payload), &fields) != nil {
-		return false
+	raw := []byte(payload)
+	var envelope struct {
+		Type string `json:"type,case:strict"`
 	}
-	var eventType string
-	if json.Unmarshal(fields["type"], &eventType) != nil {
-		return false
-	}
-	return strings.TrimSpace(eventType) == "error" || IsTerminalEventType(eventType)
+	_ = json.Unmarshal(raw, &envelope)
+	kind := strings.TrimSpace(envelope.Type)
+	return isSSEError(name, kind, raw) || IsTerminalEventType(kind)
 }
 
 type streamWithObserver struct {
@@ -190,9 +194,14 @@ func (s *streamWithObserver) ReadContext() context.Context {
 // SSEDataPayload returns the logical data payload of one complete SSE event.
 // It preserves the SSE rule that multiple data fields are joined with a LF.
 func SSEDataPayload(rawEvent string) (string, bool) {
+	_, data, ok := SSEEventFields(rawEvent)
+	return data, ok
+}
+
+// SSEEventFields 读取最后一个 event 字段，按顺序拼接 data，不重建原帧。
+func SSEEventFields(rawEvent string) (name, data string, hasData bool) {
 	var payload strings.Builder
 	var first string
-	hasData := false
 	multiple := false
 	for len(rawEvent) > 0 {
 		line, rest := requester.SplitSSELine(rawEvent)
@@ -201,16 +210,13 @@ func SSEDataPayload(rawEvent string) (string, bool) {
 		if line == "" || strings.HasPrefix(line, ":") {
 			continue
 		}
-		field, value, hasColon := strings.Cut(line, ":")
-		if !hasColon {
-			field = line
-			value = ""
+		field, value, _ := strings.Cut(line, ":")
+		value = strings.TrimPrefix(value, " ")
+		if field == "event" {
+			name = value
 		}
 		if field != "data" {
 			continue
-		}
-		if strings.HasPrefix(value, " ") {
-			value = value[1:]
 		}
 		if !hasData {
 			first, hasData = value, true
@@ -225,7 +231,7 @@ func SSEDataPayload(rawEvent string) (string, bool) {
 		payload.WriteString(value)
 	}
 	if !multiple {
-		return first, hasData
+		return name, first, hasData
 	}
-	return payload.String(), hasData
+	return name, payload.String(), hasData
 }

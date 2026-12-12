@@ -22,10 +22,7 @@ func NewRelayImageEdits(c *gin.Context) *relayImageEdits {
 }
 
 func (r *relayImageEdits) setRequest() error {
-	if err := common.UnmarshalBodyReusable(r.c, &r.request); err != nil {
-		return err
-	}
-	if err := prepareImageRequest(r.c); err != nil {
+	if err := prepareImageRequest(r.c, config.RelayModeImagesEdits, &r.request); err != nil {
 		return err
 	}
 

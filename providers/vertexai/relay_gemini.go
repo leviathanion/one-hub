@@ -3,6 +3,7 @@ package vertexai
 import (
 	"net/http"
 	"one-api/common"
+	"one-api/common/requestctx"
 	"one-api/common/requester"
 	"one-api/providers/gemini"
 	"one-api/providers/vertexai/category"
@@ -47,14 +48,6 @@ func (p *VertexAIProvider) CreateGeminiChatStream(request *gemini.NativeRequest)
 	}
 	defer req.Body.Close()
 
-	chatHandler := &gemini.GeminiRelayStreamHandler{
-		Usage:                p.Usage,
-		ModelName:            request.Model,
-		Prefix:               `data: `,
-		RequireCachedContent: request.UsesCachedContent(),
-		RequireInputImage:    request.UsesInputImages(),
-	}
-
 	// 发送请求
 	streamRequester := p.Requester.ForHTTPProfile(requester.HTTPProfileLongStream)
 	resp, openaiErr := streamRequester.SendRequestRaw(req)
@@ -62,12 +55,7 @@ func (p *VertexAIProvider) CreateGeminiChatStream(request *gemini.NativeRequest)
 		return nil, openaiErr
 	}
 
-	stream, openaiErr := requester.RequestNoTrimStream(streamRequester, resp, chatHandler.HandlerStream)
-	if openaiErr != nil {
-		return nil, openaiErr
-	}
-
-	return stream, nil
+	return gemini.NewNativeStream(streamRequester, resp, request, p.Usage, requestctx.ProviderCredentials(p.Context)...)
 }
 
 func (p *VertexAIProvider) getGeminiRequest(request *gemini.NativeRequest) (*http.Request, *types.OpenAIErrorWithStatusCode) {

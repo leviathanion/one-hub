@@ -120,7 +120,7 @@ func checkpointBatchEvidence(d *openAIBatchData, observed map[string]*batchObser
 		e := observed[id]
 		saved := &batchPendingEvidence{Digest: hex.EncodeToString(e.digest[:]), Conflict: e.conflict, Keys: e.keys}
 		if !e.conflict {
-			saved.Usage = captureBackgroundUsage(saved.Digest, e.usage)
+			saved.Usage = captureUsageEvidence(saved.Digest, e.usage)
 		}
 		raw, err := json.Marshal(map[string]*batchPendingEvidence{id: saved})
 		if err != nil {

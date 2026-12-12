@@ -65,9 +65,6 @@ func (r *relayChat) setRequest() error {
 	if err := r.decodeCurrentRequestBody(); err != nil {
 		return err
 	}
-	if err := prepareResourceRequest(r.c, r.rawEnvelope.Raw, "chat"); err != nil {
-		return err
-	}
 	r.setOriginalModel(r.chatRequest.Model)
 	r.c.Set("skip_only_chat", len(r.chatRequest.Tools) > 0)
 	prepareChatChannelAffinity(r.c, r.chatRequest.Model, chatPromptCacheKey(r.rawEnvelope.Fields))
@@ -92,7 +89,7 @@ func (r *relayChat) decodeCurrentRequestBody() error {
 	if err := decodeChatRequestProjection(raw, &r.chatRequest); err != nil {
 		return err
 	}
-	if err := authorizeMediaRequest(r.c, raw, "chat"); err != nil {
+	if err := prepareResourceRequest(r.c, raw, "chat"); err != nil {
 		return err
 	}
 	r.rawEnvelope = envelope
@@ -112,7 +109,7 @@ func (r *relayChat) decodeCurrentRequestBody() error {
 
 	// 归一化：统一 ReasoningEffort 和 Reasoning
 	r.chatRequest.NormalizeReasoning()
-	if err := validateChatSupportedSurface(&r.chatRequest, envelope.Fields); err != nil {
+	if err := validateResourceSurface(envelope.Fields["tools"], commonresponses.ToolResourceReferences); err != nil {
 		return err
 	}
 

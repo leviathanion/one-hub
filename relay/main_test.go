@@ -25,6 +25,46 @@ type mainTestProvider struct {
 	providersBase.BaseProvider
 }
 
+func TestRelayImageEditPreservesLocalSetupErrors(t *testing.T) {
+	db := setupRelayTestDB(t, &model.ResourceOwner{})
+	check := func(contentType string, status int, code string) {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/images/edits", strings.NewReader(`{"model":"gpt-image-1","markup":{"file_id":"unknown"}}`))
+		ctx.Request.Header.Set("Content-Type", contentType)
+		ctx.Set("id", 1)
+		Relay(ctx)
+
+		var result types.OpenAIErrorResponse
+		if err := json.Unmarshal(recorder.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		if recorder.Code != status || result.Error.Code != code || result.Error.Message == "" || json.Valid([]byte(result.Error.Message)) {
+			t.Errorf("期望 HTTP %d 和单层错误 %s，收到 HTTP %d %s", status, code, recorder.Code, recorder.Body.String())
+		}
+	}
+	check("application/json", http.StatusNotFound, "resource_not_found")
+	check("text/plain", http.StatusBadRequest, "invalid_image_request")
+	if err := db.Migrator().DropTable(&model.ResourceOwner{}); err != nil {
+		t.Fatal(err)
+	}
+	check("application/json", http.StatusServiceUnavailable, "resource_owner_unavailable")
+}
+
+func TestRelaySetupErrorRespectsAdapterAndUpstreamBoundaries(t *testing.T) {
+	local := common.StringErrorWrapperLocal("bad request", "local_code", http.StatusBadRequest)
+	if got := wrapRelaySetupError(&relayRecraftNative{}, "request", local, "one_hub_error", http.StatusBadRequest); got.Code != "invalid_request" {
+		t.Fatalf("未保留 Recraft 的错误映射，收到 %+v", got)
+	}
+	upstream := common.StringErrorWrapper("upstream failed", "upstream_code", http.StatusForbidden)
+	upstream.ReplayRawResponse = true
+	got := wrapRelaySetupError(&relayChat{}, "provider", upstream, "one_hub_error", http.StatusServiceUnavailable)
+	if !got.LocalError || got.ReplayRawResponse || got.Code != "one_hub_error" || got.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("通用准备阶段不得直接透传上游错误，收到 %+v", got)
+	}
+}
+
 func TestRelayChatSetRequestRequiresOnlyProxyOwnedModel(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

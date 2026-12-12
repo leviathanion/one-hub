@@ -2,6 +2,7 @@ package billing
 
 import (
 	"context"
+	"math"
 	"testing"
 
 	"one-api/common/config"
@@ -251,6 +252,36 @@ func TestApplySettlementProjectionUsesFinalQuota(t *testing.T) {
 	}
 	if log.Metadata.Data()["user_agent"] != "Codex/1.2" {
 		t.Fatalf("expected consume log to persist metadata user-agent, got %#v", log.Metadata.Data())
+	}
+}
+
+func TestProjectSettlementSumsCacheWriteBucketsOnce(t *testing.T) {
+	useSettlementTestDB(t)
+	insertSettlementFixtures(t)
+	logEnabled, batch := config.LogConsumeEnabled, config.BatchUpdateEnabled
+	config.LogConsumeEnabled, config.BatchUpdateEnabled = true, false
+	t.Cleanup(func() { config.LogConsumeEnabled, config.BatchUpdateEnabled = logEnabled, batch })
+
+	for _, tc := range []struct{ short, long, want int }{
+		{3, 4, 7},
+		{math.MaxInt, 1, math.MaxInt},
+	} {
+		usage := &types.Usage{
+			PromptTokens:        tc.want,
+			PromptTokensDetails: types.PromptTokensDetails{CacheWriteTokens: tc.want},
+			ExtraTokens:         map[string]int{config.UsageExtraTTL30mTokens: tc.short, config.UsageExtraTTL12hTokens: tc.long},
+		}
+		cmd := SettlementCommand{UserID: 1, TokenID: 1, ChannelID: 1, ModelName: "ttl", FinalQuota: 10, UsageSummary: NewUsageSummary(usage)}
+		if err := ProjectSettlement(context.Background(), cmd, nil); err != nil {
+			t.Fatal(err)
+		}
+		var log model.Log
+		if err := model.DB.Last(&log).Error; err != nil {
+			t.Fatal(err)
+		}
+		if log.CacheWriteTokens != tc.want {
+			t.Fatalf("cache write tokens = %d, want %d", log.CacheWriteTokens, tc.want)
+		}
 	}
 }
 

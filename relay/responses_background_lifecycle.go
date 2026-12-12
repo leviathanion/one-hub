@@ -3,7 +3,6 @@ package relay
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
@@ -26,14 +25,51 @@ func storedBackgroundSink(c *gin.Context, owner *model.ResponseOwner) *backgroun
 	c.Set(responsesBackgroundObserverDoneContextKey, sink.done)
 	return sink
 }
+
 func observeStoredBackground(sink *backgroundObservationSink, owner *model.ResponseOwner, raw []byte) {
 	if sink == nil || owner == nil {
 		return
 	}
 	var response types.OpenAIResponsesResponses
-	if response.DecodeCapturedProviderJSON(raw) == nil && response.ID == owner.ResponseID {
-		sink.Submit(&response, nil)
+	if response.DecodeCapturedProviderJSON(raw) != nil || response.ID != owner.ResponseID {
+		return
 	}
+	usage := &types.Usage{}
+	commonresponses.ObserveStoredResponsesUsage(&response, usage)
+	sink.Submit(&response, usage)
+}
+
+type storedBackgroundStream struct {
+	tracker commonresponses.StreamUsageTracker
+	usage   types.Usage
+}
+
+// 终态已提交或跟踪超限时停止观察，原始事件仍继续交付。
+func (s *storedBackgroundStream) observe(sink *backgroundObservationSink, ownerID, event string) (stop bool) {
+	payload, ok := commonresponses.SSEDataPayload(event)
+	if !ok {
+		return false
+	}
+	observed, ok := commonresponses.ParseStoredStreamUsageEvent([]byte(payload), ownerID)
+	if !ok {
+		return false
+	}
+	if err := s.tracker.Observe(&s.usage, observed); err != nil {
+		return true
+	}
+	if !commonresponses.IsResponseLifecycleEvent(observed.Type) {
+		return false
+	}
+	if commonresponses.IsTerminalEventType(observed.Type) {
+		sink.Submit(observed.Response, &s.usage)
+		return true
+	}
+	// 恢复可能从 in_progress 开始；保留已确认的快照与声明，但不授权中间汇总。
+	snapshot := &types.Usage{}
+	commonresponses.ObserveStoredResponsesUsage(observed.Response, snapshot)
+	snapshot.ResponsesSearch = s.usage.ResponsesSearch
+	sink.Submit(&types.OpenAIResponsesResponses{ID: ownerID}, snapshot)
+	return false
 }
 
 // Retrieval/cancel already have an owner. Billing observation must not delay
@@ -95,17 +131,20 @@ func responseStoredLifecycleStream(c *gin.Context, response *http.Response, owne
 	c.Writer.WriteHeader(response.StatusCode)
 	framer := commonresponses.NewSSEChunkFramer(responsesStreamMaxEventBytes)
 	credentials := requestctx.ProviderCredentials(c)
+	var stream storedBackgroundStream
+	firstEvent := true
+	write := func(bom, event string) error {
+		return ioOwner.WriteEvent(bom + redactProviderSSEEvent(event, credentials...))
+	}
 	deliver := func(event string) (bool, error) {
-		if err := ioOwner.WriteEvent(redactProviderSSEEvent(event, credentials...)); err != nil {
+		bom, event := splitSSEStart(c, event, firstEvent)
+		firstEvent = false
+		if err := write(bom, event); err != nil {
 			return true, err
 		}
-		if payload, ok := commonresponses.SSEDataPayload(event); ok && sink != nil {
-			var envelope struct {
-				Type     string          `json:"type"`
-				Response json.RawMessage `json:"response"`
-			}
-			if json.Unmarshal([]byte(payload), &envelope) == nil && commonresponses.IsResponseLifecycleEvent(envelope.Type) {
-				observeStoredBackground(sink, owner, envelope.Response)
+		if sink != nil && response.StatusCode >= 200 && response.StatusCode < 300 {
+			if stream.observe(sink, owner.ResponseID, event) {
+				sink = nil
 			}
 		}
 		return false, nil
@@ -120,14 +159,19 @@ func responseStoredLifecycleStream(c *gin.Context, response *http.Response, owne
 			}
 		}
 		if readErr != nil {
+			// Read 可以同时返回数据和错误。未分帧的尾部只交付，不参与计费。
+			if pending := framer.TakePending(); pending != "" {
+				if err := write(splitSSEStart(c, pending, firstEvent)); err != nil {
+					panic(http.ErrAbortHandler)
+				}
+			}
 			if readErr != io.EOF {
 				logger.LogError(c.Request.Context(), "stored response stream read failed: "+readErr.Error())
 				panic(http.ErrAbortHandler)
 			}
-			if pending := framer.TakePending(); pending != "" {
-				if _, err := deliver(pending); err != nil {
-					panic(http.ErrAbortHandler)
-				}
+			// 恢复流可能在搜索 done 后结束，已确认的调用留给同一任务后续结算。
+			if sink != nil && len(stream.usage.ExtraBilling) > 0 {
+				sink.Submit(&types.OpenAIResponsesResponses{ID: owner.ResponseID}, &stream.usage)
 			}
 			return nil
 		}

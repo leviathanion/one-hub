@@ -443,6 +443,41 @@ func TestBatchOnlyInterpretsResourceLocationsOfItsDialect(t *testing.T) {
 	}
 }
 
+func TestBatchInputResourceAuthorizationByEndpoint(t *testing.T) {
+	for _, tc := range []struct {
+		endpoint, fields string
+		allow            bool
+	}{
+		{"/v1/images/edits", `"markup":{"file_id":"another_channel"}`, false},
+		{"/v1/images/generations", `"markup":{"file_id":"another_channel"}`, true},
+		{"/v1/responses", `"input":[{"role":"user","content":[{"type":"input_audio","file_id":"missing"}]}]`, false},
+		{"/v1/responses", `"input":[{"type":"additional_tools","tools":[{"type":"file_search","vector_store_ids":["vs"]}]}]`, false},
+		{"/v1/chat/completions", `"messages":[{"role":"user","content":[{"type":"input_audio","file_id":"missing"}]}]`, true},
+	} {
+		t.Run(tc.endpoint, func(t *testing.T) {
+			var creates atomic.Int32
+			_, makeContext := batchFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/files/file-input/content" {
+					fmt.Fprintf(w, `{"custom_id":"a","method":"POST","url":%q,"body":{"model":"gpt-5",%s}}`, tc.endpoint, tc.fields)
+					return
+				}
+				creates.Add(1)
+				io.WriteString(w, `{"id":"batch-input","status":"validating"}`)
+			})
+			seedRequestResource(t, "file", "another_channel", 1, 18)
+			c, rec := makeContext("POST", "/v1/batches", strings.NewReader(fmt.Sprintf(`{"input_file_id":"file-input","endpoint":%q}`, tc.endpoint)))
+			BatchRelay(c)
+			if tc.allow {
+				if rec.Code != 200 || creates.Load() != 1 {
+					t.Fatalf("extension blocked: %d %s", rec.Code, rec.Body)
+				}
+			} else if rec.Code != 400 || !strings.Contains(rec.Body.String(), "batch_admission_failed") || creates.Load() != 0 {
+				t.Fatalf("admission=%d %s creates=%d", rec.Code, rec.Body, creates.Load())
+			}
+		})
+	}
+}
+
 func TestBatchIdentityModelMappingPreservesOriginalBillingPolicy(t *testing.T) {
 	channel, makeContext := batchFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {

@@ -2327,19 +2327,6 @@ func (a *ResponsesWSSessionActor) forgetConnectionLocalEphemeralResponseID(respo
 	}
 }
 
-func responsesWSProviderDownstreamResponseID(event ResponsesWSEventProviderDownstream) string {
-	if event.Frame != nil && event.Frame.Kind() == responsesws.FrameKindText {
-		return responsesws.ProviderResponseID(event.Frame.Payload())
-	}
-	if event.ResponseID != "" {
-		return event.ResponseID
-	}
-	if event.Usage != nil {
-		return event.Usage.ResponseID
-	}
-	return ""
-}
-
 func responsesWSProviderResponseIDsAgree(ids ...string) bool {
 	known := ""
 	for _, id := range ids {

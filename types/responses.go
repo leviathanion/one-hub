@@ -891,7 +891,7 @@ type OpenAIResponsesResponses struct {
 	CreatedAt            any               `json:"created_at,omitempty"`
 	Conversation         any               `json:"conversation,omitempty"`
 	Error                *OpenAIError      `json:"error,omitempty"`
-	ID                   string            `json:"id,omitempty"`
+	ID                   string            `json:"id,omitempty,case:strict"`
 	IncompleteDetail     *IncompleteDetail `json:"incomplete_details,omitempty"`
 	Instructions         any               `json:"instructions,omitempty"`
 	MaxOutputTokens      int               `json:"max_output_tokens,omitempty"`
@@ -932,6 +932,31 @@ func (r *OpenAIResponsesResponses) SetProviderRawJSON(raw []byte) {
 		return
 	}
 	r.rawProviderJSON = append(r.rawProviderJSON[:0], raw...)
+}
+
+// ResponsesEventID 按原值核对两个身份位置。缺失允许沿用已绑定的响应，
+// 无法解码或互相矛盾的字段不能授权计费。
+func ResponsesEventID(top, nested json.RawMessage) (string, bool) {
+	var id string
+	for _, raw := range []json.RawMessage{top, nested} {
+		if len(raw) == 0 {
+			continue
+		}
+		var value string
+		if json.Unmarshal(raw, &value) != nil || value == "" || id != "" && value != id {
+			return "", false
+		}
+		id = value
+	}
+	return id, true
+}
+
+func (r *OpenAIResponsesResponses) EventResponseID(top json.RawMessage) (string, bool) {
+	var nested json.RawMessage
+	if r != nil {
+		nested = r.rawFields["id"]
+	}
+	return ResponsesEventID(top, nested)
 }
 
 // ApplyUsageAttribution 保留前后冲突和无法解析的计价维度，避免回退默认值收费。
@@ -991,8 +1016,13 @@ func (r *OpenAIResponsesResponses) DecodeCapturedProviderJSON(raw []byte) error 
 // DecodeOptionalRawField stages one observation field. Unknown or malformed
 // observations do not block raw delivery and never publish a partial value.
 func DecodeOptionalRawField(fields map[string]json.RawMessage, name string, destination any) bool {
-	raw, ok := fields[name]
-	if !ok || len(bytes.TrimSpace(raw)) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+	return DecodeOptionalRawValue(fields[name], destination)
+}
+
+// DecodeOptionalRawValue 只在完整解码成功后写入目标，缺失和 null 不改变已有值。
+func DecodeOptionalRawValue(raw json.RawMessage, destination any) bool {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
 		return true
 	}
 	target := reflect.ValueOf(destination)
@@ -1451,7 +1481,7 @@ type ResponsesUsage struct {
 	OutputTokens         int                                `json:"output_tokens"`
 	TotalTokens          int                                `json:"total_tokens"`
 	OutputTokensDetails  *ResponsesUsageOutputTokensDetails `json:"output_tokens_details"`
-	InputTokensDetails   *ResponsesUsageInputTokensDetails  `json:"input_tokens_details"`
+	InputTokensDetails   *ResponsesUsageInputTokensDetails  `json:"input_tokens_details,case:strict"`
 	ProviderReported     bool                               `json:"-"`
 	ProviderTokenFields  map[string]bool                    `json:"-"`
 	providerWireObserved bool                               `json:"-"`
@@ -1496,31 +1526,12 @@ type ResponsesUsageOutputTokensDetails struct {
 }
 
 type ResponsesUsageInputTokensDetails struct {
-	AudioTokens      int `json:"audio_tokens,omitempty"`
-	CachedTokens     int `json:"cached_tokens"`
-	CacheWriteTokens int `json:"cache_write_tokens,omitempty"`
-	TextTokens       int `json:"text_tokens,omitempty"`
-	ImageTokens      int `json:"image_tokens,omitempty"`
-}
-
-// MarshalJSON keeps provider-specific cache evidence internal while preserving
-// the cache fields defined by the public Responses wire. Exact-wire relays
-// preserve provider JSON before this typed representation is involved.
-func (d ResponsesUsageInputTokensDetails) MarshalJSON() ([]byte, error) {
-	type responsesUsageInputTokensDetailsWire struct {
-		AudioTokens      int `json:"audio_tokens,omitempty"`
-		CachedTokens     int `json:"cached_tokens"`
-		CacheWriteTokens int `json:"cache_write_tokens,omitempty"`
-		TextTokens       int `json:"text_tokens,omitempty"`
-		ImageTokens      int `json:"image_tokens,omitempty"`
-	}
-	return json.Marshal(responsesUsageInputTokensDetailsWire{
-		AudioTokens:      d.AudioTokens,
-		CachedTokens:     d.CachedTokens,
-		CacheWriteTokens: d.CacheWriteTokens,
-		TextTokens:       d.TextTokens,
-		ImageTokens:      d.ImageTokens,
-	})
+	CacheWriteTokensDetails json.RawMessage `json:"cache_write_tokens_details,omitempty,case:strict"`
+	AudioTokens             int             `json:"audio_tokens,omitempty"`
+	CachedTokens            int             `json:"cached_tokens"`
+	CacheWriteTokens        int             `json:"cache_write_tokens,omitempty,case:strict"`
+	TextTokens              int             `json:"text_tokens,omitempty"`
+	ImageTokens             int             `json:"image_tokens,omitempty"`
 }
 
 func GetResponsesExtraBilling(response *OpenAIResponsesResponses) map[string]ExtraBilling {
@@ -1554,6 +1565,7 @@ func ApplyResponsesExtraBillingWithImagePartialCounts(response *OpenAIResponsesR
 	if response == nil || usage == nil {
 		return
 	}
+	usage.ResponsesSearch.Observe(response, true)
 	imageGenerationType := ResponsesImageGenerationBillingType(response)
 	searchServiceType, searchType := ResponsesWebSearchBilling(response)
 	if searchServiceType == "" {
@@ -1592,7 +1604,8 @@ func ResponsesWebSearchBilling(response *OpenAIResponsesResponses) (serviceType,
 			continue
 		}
 		toolBillingType := strings.TrimSpace(tool.SearchContextSize)
-		if toolBillingType == "" {
+		// 上下文大小仅供展示，过长时沿用缺省值，避免为它中断流或保留大字段。
+		if toolBillingType == "" || len(toolBillingType) > 256 {
 			toolBillingType = "medium"
 		}
 		if toolType == APIToolTypeWebSearch {
@@ -1609,7 +1622,7 @@ func ResponsesWebSearchBilling(response *OpenAIResponsesResponses) (serviceType,
 		}
 		serviceType = APIToolTypeWebSearchPreview
 	}
-	return serviceType, billingType
+	return serviceType, strings.Clone(billingType)
 }
 
 func ApplyResponsesImageGenerationBillingWithPartialCounts(response *OpenAIResponsesResponses, usage *Usage, imagePartialCount func(output *ResponsesOutput, outputIndex int) int) {
@@ -1790,7 +1803,7 @@ func (u *ResponsesUsage) ToOpenAIUsage() *Usage {
 	if u.InputTokensDetails != nil {
 		usage.PromptTokensDetails.AudioTokens = u.InputTokensDetails.AudioTokens
 		usage.PromptTokensDetails.CachedTokens = u.InputTokensDetails.CachedTokens
-		usage.PromptTokensDetails.CacheWriteTokens = u.InputTokensDetails.CacheWriteTokens
+		u.applyCacheWriteEvidence(usage)
 		usage.PromptTokensDetails.TextTokens = u.InputTokensDetails.TextTokens
 		usage.PromptTokensDetails.ImageTokens = u.InputTokensDetails.ImageTokens
 	}

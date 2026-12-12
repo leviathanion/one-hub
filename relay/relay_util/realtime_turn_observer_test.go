@@ -226,7 +226,7 @@ func TestRealtimeObservationAttemptDoesNotCapturePricePolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if attempt.quota.price.Model != "" || attempt.quota.settlementPrice != nil || len(attempt.quota.billingDiagnostics) != 0 {
+	if attempt.quota.price.Model != "" || attempt.quota.settlementPolicy != nil || len(attempt.quota.billingDiagnostics) != 0 {
 		t.Fatalf("observation attempt captured a price policy before settlement: %+v", attempt.quota)
 	}
 }

@@ -1,6 +1,6 @@
 import { Box, Stack, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Typography } from '@mui/material';
 import { renderQuota } from 'utils/common';
-import { calculatePrice, formatBillingNumber, getBillingCostRows, getTokenBillingDetails } from './quotaDetail';
+import { calculatePrice, formatBillingNumber, formatIncludedUsage, getBillingCostRows, getTokenBillingDetails } from './quotaDetail';
 import BillingRuleDetails from './BillingRuleDetails';
 import { useTranslation } from 'react-i18next';
 import PropTypes from 'prop-types';
@@ -65,14 +65,7 @@ export default function QuotaWithDetailContent({ item }) {
                     : text(row.kind === 'tokens' ? 'tokenCount' : 'callCount', { countText: number(row.count) })}
                   {row.adjustments?.map((adjustment) => (
                     <Typography key={adjustment.key} variant="caption" display="block" color="text.secondary">
-                      {text('includedUsage', {
-                        name: text('tokenKinds.' + adjustment.key),
-                        countText: number(adjustment.value),
-                        price:
-                          adjustment.ratio === null
-                            ? text('notRecorded')
-                            : text('perMillionTokens', { price: calculatePrice(adjustment.ratio, 1, false) })
-                      })}
+                      {formatIncludedUsage(adjustment, t, i18n.language)}
                     </Typography>
                   ))}
                 </TableCell>

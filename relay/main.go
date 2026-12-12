@@ -84,6 +84,10 @@ func wrapRelaySetupError(relay RelayBaseInterface, stage string, err error, defa
 			return wrapped
 		}
 	}
+	var apiErr *types.OpenAIErrorWithStatusCode
+	if errors.As(err, &apiErr) && apiErr.LocalError {
+		return apiErr
+	}
 	return common.StringErrorWrapperLocal(err.Error(), defaultCode, statusCode)
 }
 
